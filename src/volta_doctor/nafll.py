@@ -2,24 +2,34 @@
 
 Hardware mechanism:
   Each AVFS NAFLL domain exposes a post-divider M in the low byte of +0x04
-  (stock word: tag=0xB9, P=1, M=27). Effective clock scales by `27 / M` at the
-  existing rail voltage without flashing VBIOS.
+  (stock word: 0xB901001B -> tag=0xB9, P=1, M=27). Effective clock scales by
+  `27 / M` at the existing rail voltage without flashing VBIOS.
 
-IMPORTANT STABILITY WARNING:
-  Lowering `sm` M below 27 can wedge GV100 during P0 -> P8 idle transitions on some cards
-  (particularly low-rail PCIe models) when compute clients exit. For 24/7 production use,
-  prefer native Soft-vBIOS (`volta-doctor apply vbios`) which uses 100% factory PMU DVFS.
-  Use NAFLL tuning only when explicitly opted in (`--i-understand-risk`).
+Safety Guards:
+  - Strict Tesla V100 PCI ID allowlist (`V100_PCI_IDS`).
+  - Verifies upper 16 bits == `0xB901` (`tag=0xB9, P=1`) before modifying low byte.
+  - Stricter floor on `sm` (`M >= 25`) vs non-SM domains (`M >= 23`).
+  - Requires GPU idle (0 compute apps) before lowering `M < 27`; restoring `M = 27` is always allowed.
+  - Gated behind `--i-understand-risk`: lowering `sm` M below 27 can wedge GV100 during
+    P0 -> P8 idle transitions. For 24/7 operation, prefer native Soft-vBIOS.
 """
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict
 
-from .constants import NAFLL_ALIASES, NAFLL_DOMAINS, NAFLL_MAX_M, NAFLL_MIN_M, NAFLL_STOCK_M
-from .utils import norm_bdf, open_bar0, require_root
+from .constants import (
+    NAFLL_ALIASES,
+    NAFLL_DOMAINS,
+    NAFLL_EXPECTED_UPPER16,
+    NAFLL_MAX_M,
+    NAFLL_MIN_M,
+    NAFLL_SM_MIN_M,
+    NAFLL_STOCK_M,
+)
+from .utils import discover_v100_pci, norm_bdf, open_bar0, query_compute_apps, require_root
 
 
 def canonical_domain(name: str) -> str:
@@ -64,7 +74,7 @@ def set_nafll_dividers(
     dry_run: bool = False,
     allow_experimental: bool = False,
 ) -> Dict[str, dict]:
-    """Write NAFLL post-divider M values on a single GV100 (or restore to stock M=27)."""
+    """Write NAFLL post-divider M values on a single Tesla V100 (or restore to stock M=27)."""
     norm_targets = {canonical_domain(k): int(v) for k, v in targets.items()}
     restoring_only = all(v == NAFLL_STOCK_M for v in norm_targets.values())
     if not restoring_only and not allow_experimental:
@@ -73,17 +83,33 @@ def set_nafll_dividers(
             "Pass --i-understand-risk to enable, or use `volta-doctor apply vbios` for 24/7 boost."
         )
     for dom, m_val in norm_targets.items():
-        if not (NAFLL_MIN_M <= m_val <= NAFLL_MAX_M):
-            raise ValueError(f"NAFLL {dom} M={m_val} outside safe bounds [{NAFLL_MIN_M}, {NAFLL_MAX_M}]")
+        floor = NAFLL_SM_MIN_M if dom == "sm" else NAFLL_MIN_M
+        if not (floor <= m_val <= NAFLL_MAX_M):
+            raise ValueError(f"NAFLL {dom} M={m_val} outside safe bounds [{floor}, {NAFLL_MAX_M}]")
     if not dry_run:
         require_root("Programming NAFLL M-dividers via BAR0")
 
     nbdf = norm_bdf(bdf)
+    pci_devs = discover_v100_pci()
+    if nbdf not in pci_devs:
+        raise RuntimeError(f"{nbdf}: not a supported Tesla V100 PCI device")
+
+    if not dry_run and not restoring_only:
+        apps = [a for a in query_compute_apps() if a["bdf"] == nbdf]
+        if apps:
+            raise RuntimeError(f"{nbdf}: {len(apps)} active compute app(s) attached — refusing live NAFLL overclock")
+
     changes: Dict[str, dict] = {}
     with open_bar0(nbdf, writable=not dry_run) as bar0:
         for dom, want_m in norm_targets.items():
             coeff_off, _ = NAFLL_DOMAINS[dom]
             cur = bar0.rd(coeff_off, f"NAFLL_{dom}_COEFF")
+            upper16 = (cur >> 16) & 0xFFFF
+            if upper16 != NAFLL_EXPECTED_UPPER16:
+                raise RuntimeError(
+                    f"{nbdf}: unexpected NAFLL {dom} register format 0x{cur:08X} "
+                    f"(expected upper16=0x{NAFLL_EXPECTED_UPPER16:04X}); refusing write"
+                )
             cur_m = cur & 0xFF
             new_word = (cur & ~0xFF) | (want_m & 0xFF)
             if not dry_run and new_word != cur:

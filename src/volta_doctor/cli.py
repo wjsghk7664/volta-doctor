@@ -14,7 +14,12 @@ from .check import format_report_markdown, format_report_text, run_diagnostics
 from .constants import (
     GUARD_STATE_FILE,
     HBM_CONF_PATH,
+    HBM_EXP_MAX_NDIV,
+    HBM_SAFE_MAX_NDIV,
     HBM_STOCK_NDIV,
+    MAX_EXTREME_PL_SXM2_W,
+    MAX_SAFE_PL_PCIE_W,
+    MAX_SAFE_PL_SXM2_W,
     NAFLL_CONF_PATH,
     VBIOS_CONF_PATH,
     VBIOS_STOCK_CEIL_MHZ,
@@ -140,8 +145,19 @@ def cmd_probe(args: argparse.Namespace) -> int:
         if not args.card:
             print("ERROR: `probe cliff` requires --card <BDF>", file=sys.stderr)
             return 2
-        if args.max_ndiv > 82 and not args.i_understand_risk:
-            print("ERROR: --max-ndiv > 82 (1107 MHz) requires --i-understand-risk", file=sys.stderr)
+        if args.max_ndiv > HBM_EXP_MAX_NDIV:
+            print(
+                f"ERROR: --max-ndiv {args.max_ndiv} exceeds hard ceiling {HBM_EXP_MAX_NDIV} "
+                f"({ndiv_to_mhz(HBM_EXP_MAX_NDIV):.1f} MHz)",
+                file=sys.stderr,
+            )
+            return 2
+        if args.max_ndiv > HBM_SAFE_MAX_NDIV and not args.i_understand_risk:
+            print(
+                f"ERROR: --max-ndiv > {HBM_SAFE_MAX_NDIV} ({ndiv_to_mhz(HBM_SAFE_MAX_NDIV):.1f} MHz) "
+                "requires --i-understand-risk",
+                file=sys.stderr,
+            )
             return 2
         out = []
         for c in args.card:
@@ -188,7 +204,12 @@ def cmd_apply(args: argparse.Namespace) -> int:
                 for c in args.card
             ]
         else:
-            plan = read_vbios_conf(Path(args.vbios_conf), devs)
+            plan = read_vbios_conf(
+                Path(args.vbios_conf),
+                devs,
+                allow_high_power=args.allow_high_power and args.i_understand_risk,
+                allow_extreme=args.i_understand_risk,
+            )
             entries = list(plan.values())
             for e in entries:
                 if args.pl is not None:
@@ -214,6 +235,8 @@ def cmd_apply(args: argparse.Namespace) -> int:
                 f"{tag} {r['bdf']} ({r['ver']}, {r['source']}): {r['clock_mhz']}MHz/{r['pl_w']}W/{vfe_s} "
                 f"({r['changed_bytes']} B changed) -> {r['registry']}"
             )
+        if results and not args.dry_run:
+            print("[NOTE] Staged Soft-vBIOS activates on next GPU adapter init (reboot or driver reload).")
 
     if target in ("app-clock", "all"):
         _apply_app_clocks(args.card or None, reset=False, dry_run=args.dry_run)
@@ -236,7 +259,7 @@ def cmd_apply(args: argparse.Namespace) -> int:
                 ndiv,
                 dry_run=args.dry_run,
                 allow_experimental=args.i_understand_risk,
-                force_live=args.force_live,
+                force_live=False,
             )
             tag = "[DRY-RUN]" if r["dry_run"] else "[OK]"
             print(
@@ -304,6 +327,13 @@ def cmd_guard(args: argparse.Namespace) -> int:
 
 
 def cmd_install(args: argparse.Namespace) -> int:
+    if args.no_guard and (not args.no_vbios or not args.no_hbm) and not args.i_understand_risk:
+        print(
+            "ERROR: Installing Soft-vBIOS/HBM2 unlock services with --no-guard disables thermal & ECC protection. "
+            "Pass --i-understand-risk to confirm.",
+            file=sys.stderr,
+        )
+        return 2
     acts = install_services(
         enable_vbios=not args.no_vbios,
         enable_hbm=not args.no_hbm,
@@ -368,7 +398,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr.add_argument("--restore-stock", action="store_true", help="Restore stock 877.5 MHz after cliff probe instead of applying recommended NDIV")
     p_pr.add_argument("--write-conf", action="store_true", help="Write recommended NDIV into /etc/volta-doctor/hbm.conf")
     p_pr.add_argument("--conf", default=str(HBM_CONF_PATH))
-    p_pr.add_argument("--i-understand-risk", action="store_true", help="Allow experimental NDIV > 82")
+    p_pr.add_argument("--i-understand-risk", action="store_true", help=f"Allow experimental NDIV > {HBM_SAFE_MAX_NDIV} (up to {HBM_EXP_MAX_NDIV})")
     p_pr.add_argument("--json", action="store_true")
     p_pr.set_defaults(func=cmd_probe)
 
@@ -376,12 +406,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_ap = sub.add_parser("apply", help="Apply zero-flash unlocks (vbios, hbm, app-clock, nafll, or all)")
     p_ap.add_argument("target", choices=("vbios", "hbm", "app-clock", "nafll", "all"))
     p_ap.add_argument("--card", action="append", default=[])
-    p_ap.add_argument("--pl", type=int, default=None, help="Target power limit in Watts (vbios)")
+    p_ap.add_argument("--pl", type=int, default=None, help=f"Target power limit W (safe: {MAX_SAFE_PL_SXM2_W}W SXM2 / {MAX_SAFE_PL_PCIE_W}W PCIe hard cap)")
     p_ap.add_argument("--clock", type=int, default=VBIOS_STOCK_CEIL_MHZ, help="Target SM boost ceiling MHz (1912 safe; up to 2500 with --i-understand-risk)")
-    p_ap.add_argument("--vfe", choices=sorted(VFE_PRESETS_4F), default=None, help="Opt-in VFE voltage curve preset (88.00.4F.00.09 only; requires --i-understand-risk)")
-    p_ap.add_argument("--allow-high-power", action="store_true", help="Allow >350W SXM2 (up to 450W on 4F) / >250W PCIe (requires --i-understand-risk)")
-    p_ap.add_argument("--ndiv", type=int, default=None, help="Target HBM2 NDIV (65..82; f = 13.5 * NDIV MHz)")
-    p_ap.add_argument("--force-live", action="store_true", help="Allow HBM2 NDIV change while GPU is non-idle")
+    p_ap.add_argument(
+        "--vfe",
+        choices=sorted(VFE_PRESETS_4F),
+        default=None,
+        help="Opt-in VFE curve lift (mild=1.100V, high=1.125V on 4F only; keeps factory thermal derating; requires --i-understand-risk)",
+    )
+    p_ap.add_argument(
+        "--allow-high-power",
+        action="store_true",
+        help=f"Allow >{MAX_SAFE_PL_SXM2_W}W SXM2 (up to {MAX_EXTREME_PL_SXM2_W}W on 4F; PCIe hard-locked at {MAX_SAFE_PL_PCIE_W}W; requires --i-understand-risk)",
+    )
+    p_ap.add_argument(
+        "--ndiv",
+        type=int,
+        default=None,
+        help=f"Target HBM2 NDIV (65..{HBM_SAFE_MAX_NDIV} safe; up to {HBM_EXP_MAX_NDIV} with --i-understand-risk; GPU must be idle)",
+    )
     p_ap.add_argument("--domain", action="append", default=[], help="NAFLL domain=M override (e.g. xbar0=24; experimental)")
     p_ap.add_argument("--vbios-conf", default=str(VBIOS_CONF_PATH))
     p_ap.add_argument("--hbm-conf", default=str(HBM_CONF_PATH))
@@ -424,6 +467,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_in.add_argument("--sbe-action", choices=("restore", "stepdown"), default="restore")
     p_in.add_argument("--soft-temp", type=int, default=67)
     p_in.add_argument("--hard-temp", type=int, default=70)
+    p_in.add_argument("--i-understand-risk", action="store_true", help="Required if combining --no-guard with unlock services")
     p_in.add_argument("--dry-run", action="store_true")
     p_in.set_defaults(func=cmd_install)
 

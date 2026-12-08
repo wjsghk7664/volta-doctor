@@ -11,6 +11,7 @@ import subprocess
 from typing import Dict, Iterator, List, Optional
 
 from .constants import (
+    ALLOWED_BAR0_WRITE_OFFSETS,
     BAR0_LEN,
     BOOT0_GV100,
     BOOT0_OFF,
@@ -242,6 +243,10 @@ class GuardedBar0:
     def wr(self, off: int, val: int, name: str = "") -> None:
         if not self.writable:
             raise RuntimeError(f"{self.bdf}: write attempted on read-only BAR0 mapping ({name or hex(off)})")
+        if off not in ALLOWED_BAR0_WRITE_OFFSETS:
+            raise RuntimeError(
+                f"{self.bdf}: refusing BAR0 write to non-whitelisted offset 0x{off:06X} ({name or 'unknown'})"
+            )
         if off < 0 or off + 4 > BAR0_LEN:
             raise ValueError(f"{self.bdf}: BAR0 write offset out of range 0x{off:06X}")
         self.canary(f"pre-wr:{name or hex(off)}")

@@ -17,11 +17,11 @@ Cross-loading a different VBIOS version (e.g., `88.00.4F.00.09` onto an `88.00.1
 
 `volta-doctor` therefore reads **each GPU's own BAR0 PROM (`0x300000`, 320 KiB)** twice with retry verification, validates strict stock byte assertions, patches only the requested coordinates for that exact ROM family, recomputes all prefix zero-sum checksum tails in ascending order, and fingerprints the card's InfoROM tail (`0x3E400..0x50000`) in `manifest.json` so physically swapping GPUs invalidates stale caches automatically.
 
-| Native VBIOS | SKU | Clock Table Base | Power Policy Offset | Stock / Safe / Extreme PL | Checksum Tails | VFE Curve Unlock |
+| Native VBIOS | SKU | Clock Table Base | Power Policy Offset | Stock / Safe / Opt-In Max PL | Checksum Tails | VFE Curve Lift (`<= 1.125 V`, stock derating) |
 |---|---|---|---|---|---|---|
-| `88.00.4F.00.09` | V100-SXM2-16GB | `0x30B00` | `0x32A8F` (Entry 4, `type=0x04`) | `300 / 350 / 450 W` | `0x0E3FF, 0x3DDFF` | Supported (`mild`, `high`, `ladp20`) |
+| `88.00.4F.00.09` | V100-SXM2-16GB | `0x30B00` | `0x32A8F` (Entry 4, `type=0x04`) | `300 / 350 / 380 W` | `0x0E3FF, 0x3DDFF` | Supported (`mild` `1.100 V`, `high` `1.125 V`) |
 | `88.00.13.00.02` | V100-SXM2-16GB | `0x30500` | `0x3240A` (Entry 2, `type=0x01`) | `300 / 300 / 300 W` *(RM WAR)* | `0x0E5FF, 0x3D7FF, 0x3E3FF` | Not enabled |
-| `88.00.7E.00.03` | V100-PCIE-32GB | `0x32300` | `0x3428B` (Entry 2, `type=0x01`) | `250 / 250 / 300 W` | `0x0E3FF, 0x3FFFF, 0x411FF` | Not enabled |
+| `88.00.7E.00.03` | V100-PCIE-32GB | `0x32300` | `0x3428B` (Entry 2, `type=0x01`) | `250 / 250 / 250 W` *(8-pin hard cap)* | `0x0E3FF, 0x3FFFF, 0x411FF` | Not enabled |
 
 ### Why `88.00.13.00.02` Is Clamped at 300 W
 On `G5030201` boards with early VBIOS changelist `CL < 22,687,965` (`88.00.13.00.02` has `CL = 22,386,146`, whereas `88.00.4F.00.09` has `CL = 23,797,866`), NVIDIA's RM driver contains a hardcoded bug workaround (`_nv051723rm`) that deletes `P[11] Entry[tgpPolicyIdx]` and injects a `100 W / 300 W / 300 W` policy in kernel RAM. Spoofing the BIT `'i'` changelist would simultaneously disable RM's `VoltRail` (`CL < 22,662,859`), `Power Sensor` (`CL < 22,687,965`), and `Thermal` (`CL < 22,689,242`) hardware workarounds; therefore `volta-doctor` cleanly enforces a 300 W ceiling on `88.00.13.00.02` while still unlocking its full `1912 MHz` SM boost ceiling and preserving 100% ECC.
@@ -56,4 +56,4 @@ Because HBM2 PLL `NDIV` scaling keeps DRAM timing parameters (`tRCD`, `tRP`, `tR
 
 ## 4. AVFS NAFLL Post-Divider `M` Tuning (`nafll.py`, Tier 3 Experimental)
 
-GV100 exposes per-domain NAFLL post-dividers in the low byte of `+0x04` (`sm` `0x132A04`, `xbar0` `0x136404`, `xbarE` `0x136E04`, `video` `0x136604`, stock `M = 27`). Lowering `M` scales effective frequency by `27 / M` at the existing rail voltage. Because lowering `sm` `M < 27` can wedge some GPUs during `P0 -> P8` idle transitions when compute processes exit, `volta-doctor` gates NAFLL tuning behind `--i-understand-risk` and recommends native Soft-vBIOS for 24/7 operation.
+GV100 exposes per-domain NAFLL post-dividers in the low byte of `+0x04` (`sm` `0x132A04`, `xbar0` `0x136404`, `xbarE` `0x136E04`, `video` `0x136604`, stock `M = 27`, upper 16-bit header `0xB901`). Lowering `M` (`sm >= 25`, non-SM `>= 23`, idle-only) scales effective frequency by `27 / M` at the existing rail voltage. Because lowering `sm` `M < 27` can wedge some GPUs during `P0 -> P8` idle transitions when compute processes exit, `volta-doctor` gates NAFLL tuning behind `--i-understand-risk` and recommends native Soft-vBIOS for 24/7 operation.

@@ -31,21 +31,22 @@ Short sequential copy benchmarks often miss marginal HBM2 clocks that fail hours
 
 | Tier | Feature | Command | Risk & Requirements |
 |---|---|---|---|
-| **Tier 1 (Safe 24/7)** | Native Per-GPU Soft-vBIOS (`1912 MHz` SM ceiling, stock VFE voltage, stock PL or `350 W` on `4F` SXM2) | `volta-doctor apply vbios --save-cache` | Zero-flash, zero-`rmmod`, 100% ECC/InfoROM preserved (`88.00.4F.00.09`, `88.00.13.00.02`, `88.00.7E.00.03`) |
-| **Tier 1 (Safe 24/7)** | Per-Card HBM2 PLL `NDIV` Unlock (`65..82`, `877.5..1107.0 MHz`, hardware-metered) | `volta-doctor apply hbm` | Must be paired with `probe cliff` guard-band & `guard` daemon |
+| **Tier 1 (Safe 24/7)** | Native Per-GPU Soft-vBIOS (`1912 MHz` SM ceiling, 100% stock VFE voltage & thermal derating, stock PL or `350 W` on `4F` SXM2; **PCIe hard-locked at `250 W`**) | `volta-doctor apply vbios --save-cache` | Zero-flash, zero-`rmmod`, 100% ECC/InfoROM preserved (`88.00.4F.00.09`, `88.00.13.00.02`, `88.00.7E.00.03`) |
+| **Tier 1 (Safe 24/7)** | Per-Card HBM2 PLL `NDIV` Unlock (`65..82`, `877.5..1107.0 MHz`, hardware-metered, idle-only upward switching) | `volta-doctor apply hbm` | Must be paired with `probe cliff` guard-band & `guard` daemon |
 | **Tier 1 (Safe 24/7)** | Max Application Clock Lock & Persistence Mode | `volta-doctor apply app-clock` | Safe |
-| **Tier 2 (Opt-In Extreme)** | High-Power SXM2 Unlock (up to `450 W` on `4F`) / PCIe (up to `300 W` on `7E`) | `volta-doctor apply vbios --pl 450 --allow-high-power --i-understand-risk` | Dedicated liquid cooling & VRM airflow required |
-| **Tier 2 (Opt-In Extreme)** | Extended Boost Ceiling (`1912 -> 2500 MHz`, TLVs + `slot14`) & VFE Voltage Curve Unlock (`mild` / `high` / `ladp20` on `4F`) | `volta-doctor apply vbios --clock 2500 --vfe ladp20 --i-understand-risk` | Raises NVVDD rail ceiling & reduces thermal derating; liquid cooling required |
-| **Tier 3 (Experimental)** | AVFS NAFLL Post-Divider `M` Tuning (`sm`, `xbar0`, `xbarE`, `video`: `M = 22..27`) | `volta-doctor apply nafll --card <BDF> --domain xbar0=24 --i-understand-risk` | Lowering `sm` M `< 27` can hang on `P0 -> P8` idle transitions; Soft-vBIOS is strongly preferred for 24/7 |
+| **Tier 2 (Opt-In High-Power)** | High-Power SXM2 Unlock (`351..380 W` max on `4F`; **PCIe permanently capped at `250 W`** to protect single 8-pin connectors) | `volta-doctor apply vbios --pl 380 --allow-high-power --i-understand-risk` | Dedicated liquid cooling, server-grade VRM/carrier cooling, and `guard` daemon required |
+| **Tier 2 (Opt-In VFE/Clock)** | Extended Boost Ceiling (`1912..2500 MHz`, TLVs + `slot14`) & Conservative VFE Curve Lift (`mild` `1.100 V` / `high` `1.125 V` on `4F`, **never exceeding factory `1.125 V` rail cap or weakening `-1,093.75 uV/°C` thermal derating**) | `volta-doctor apply vbios --clock 2100 --vfe mild --i-understand-risk` | Liquid cooling required; stock rail/thermal derating invariants preserved |
+| **Tier 3 (Experimental)** | AVFS NAFLL Post-Divider `M` Tuning (`sm`: `25..27`, `xbar0`/`xbarE`/`video`: `23..27`) & Experimental HBM2 `NDIV` (`83..84`, up to `1134 MHz`) | `volta-doctor apply nafll --card <BDF> --domain xbar0=24 --i-understand-risk` | Idle-only; lowering `sm` M `< 27` can hang on `P0 -> P8` idle transitions; Soft-vBIOS is strongly preferred for 24/7 |
 
 ### 4. Real-Time Thermal & Zero-SBE ECC Watchdog (`guard` / `install`)
-- Protects unlocked cards (`> 900 MHz` metered HBM2) without ever throttling stock `877.5 MHz` cards.
+- Monitors **BOTH GPU die temperature (`temp_gpu_c`) AND HBM2 memory junction temperature (`temp_hbm_c`)**, acting on `max(temp_gpu_c, temp_hbm_c)` while addressing GPUs strictly by immutable PCI BDF (`-i 0000:xx:00.0`).
+- Protects **BOTH** HBM2-unlocked cards (`> 900 MHz` metered HBM2) **AND** power-unlocked cards (`> 300 W` SXM2 / `> 250 W` PCIe even at stock `877.5 MHz` HBM2: soft-throttles at `72°C`, hard-cuts power limit to stock at `76°C`).
 - **Zero-SBE default (`--sbe-trip 1`):** Catches HBM2 silicon-yield margin breaches before uncorrectable DBE (`Xid 48`) kills workloads.
 - **Selectable ECC reaction (`--sbe-action`):**
   - `restore` (default): immediately restores `877.5 MHz` + lowers power limit and latches `TRIPPED_ECC`.
   - `stepdown`: drops HBM2 by `-2 NDIV` (`-27 MHz`) on first SBE and hard-restores `877.5 MHz` on any second SBE or DBE.
-- **Two-Stage Thermal Guard:** `>= 67°C` soft throttle (`180 W`, auto-clears `<= 58°C`), `>= 70°C × 3` or `>= 75°C` hard restore to `877.5 MHz`.
-- **One-Command `systemd` Persistence (`install` / `uninstall`):** Installs `volta-doctor-vbios.service` (`Before=nvidia-persistenced.service`), `volta-doctor-hbm.service`, and `volta-doctor-guard.service`.
+- **Two-Stage Thermal Guard (HBM-unlocked):** `>= 67°C` soft throttle (`180 W`, auto-clears `<= 58°C`), `>= 70°C × 3` or `>= 75°C` hard restore to `877.5 MHz`.
+- **One-Command `systemd` Persistence (`install` / `uninstall`):** Installs `volta-doctor-vbios.service` (`Before=nvidia-persistenced.service`), `volta-doctor-hbm.service`, and `volta-doctor-guard.service` (disabling the guard alongside unlocks requires explicit `--i-understand-risk`).
 
 ---
 

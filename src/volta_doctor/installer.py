@@ -13,6 +13,7 @@ from .constants import (
     SYSTEMD_DIR,
     VBIOS_CONF_PATH,
 )
+from .guard import GuardConfig
 from .utils import require_root
 
 
@@ -96,6 +97,14 @@ def install_services(
     dry_run: bool = False,
 ) -> List[str]:
     """Install systemd services and scaffold default `/etc/volta-doctor/` config files if absent."""
+    # Validate guard thermal/ECC bounds before writing systemd units
+    GuardConfig(
+        soft_temp_c=soft_temp_c,
+        hard_temp_c=hard_temp_c,
+        emerg_temp_c=max(75, hard_temp_c + 5),
+        sbe_delta_trip=sbe_trip,
+        sbe_action=sbe_action,
+    )
     if not dry_run:
         require_root("Installing volta-doctor systemd services")
     exe = resolve_executable()
@@ -119,8 +128,10 @@ def install_services(
         ETC_DIR.mkdir(parents=True, exist_ok=True)
         if not VBIOS_CONF_PATH.is_file():
             VBIOS_CONF_PATH.write_text(
-                "# volta-doctor native Soft-vBIOS configuration (1912 MHz / stock-PL / stock-VFE)\n"
-                "# Format: <BDF | ALL_V100 | ALL_SXM2> [PL_W] [clock=<MHz>] [vfe=<mild|high|ladp20>]\n"
+                "# volta-doctor native Soft-vBIOS configuration (default: 1912 MHz / stock-PL / stock-VFE)\n"
+                "# Format: <BDF | ALL_V100 | ALL_SXM2> [PL_W] [clock=<MHz>] [vfe=<mild|high>]\n"
+                "# Note: >350W SXM2 (max 380W), clock >1912 MHz, or vfe=<mild|high> require explicit\n"
+                "#       `I_UNDERSTAND_RISK=YES` (and `ALLOW_HIGH_POWER=YES` for >350W) in this file.\n"
                 "ALL_V100\n",
                 encoding="utf-8",
             )

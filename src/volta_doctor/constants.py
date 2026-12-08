@@ -1,7 +1,15 @@
-"""Verified hardware register map, VBIOS patch specifications, and safety bounds for NVIDIA GV100 (Tesla V100).
+"""Verified hardware register map, VBIOS patch specifications, and strict safety bounds for NVIDIA GV100 (Tesla V100).
 
 All offsets and byte assertions in this module are strictly verified against GV100 hardware
 and native Tesla V100 ROM families. No proprietary firmware binaries are distributed.
+
+HARD SAFETY BOUNDS:
+  - BAR0 writes are strictly whitelisted to 5 clock-divider registers (zero SPI/VRM/PWM/fuse writes).
+  - Single-8-pin PCIe V100 (10de:1db6) is hard-capped at 250 W (factory connector/VRM rating).
+  - SXM2 V100 (10de:1db1, 4F) defaults to 300 W stock, 350 W safe liquid/high-airflow ceiling,
+    and 380 W absolute opt-in maximum (prevents SXM2-to-PCIe adapter PCB / VRM overload).
+  - Opt-in VFE presets NEVER exceed NVIDIA's own factory 1.125 V eq2 rail cap and NEVER weaken
+    NVIDIA's factory -1093.75 uV/C thermal voltage derating slope.
 """
 
 from __future__ import annotations
@@ -21,6 +29,17 @@ FORBIDDEN_READ_START = 0x988000
 FORBIDDEN_READ_END = 0x98C000
 HBMPLL_COEFF_MC = 0x98BC98  # Write-only broadcast HBM2 PLL coefficient register
 
+# Explicit BAR0 write whitelist — makes writes to SPI flash, VRM PWM, I2C, or fuse controllers impossible.
+ALLOWED_BAR0_WRITE_OFFSETS = frozenset(
+    {
+        HBMPLL_COEFF_MC,  # HBM2 PLL NDIV broadcast
+        0x132A04,         # NAFLL GPC/SM M-divider
+        0x136404,         # NAFLL XBAR0 M-divider
+        0x136E04,         # NAFLL SYS/XBAR-E M-divider
+        0x136604,         # NAFLL NVD/video M-divider
+    }
+)
+
 # Per-FBPA HBM2 PLL status & coefficients (16 FBPAs)
 FBPA_CFG_BASE = 0x903C90
 FBPA_COEFF_BASE = 0x903C98
@@ -37,7 +56,7 @@ HBM_PLL_COUNT = 8
 PROM_BASE = 0x300000
 PROM_READ_LEN = 327680  # 320 KiB
 
-# Supported GV100 Tesla V100 PCI IDs (V100S excluded from HBM overclock since already at 1107 MHz stock)
+# Supported GV100 Tesla V100 PCI IDs (V100S 10de:1df6 excluded since already at 1107 MHz stock)
 V100_PCI_IDS = {
     "10de:1db1": "Tesla V100-SXM2-16GB",
     "10de:1db4": "Tesla V100-PCIE-16GB",
@@ -46,17 +65,25 @@ V100_PCI_IDS = {
 }
 SOFT_VBIOS_SUPPORTED_PCI_IDS = ("10de:1db1", "10de:1db6")
 
+# Stock factory TDP by SKU substring (used by guard to detect power-unlocked cards even at stock HBM)
+SKU_STOCK_PL_W = {
+    "SXM2": 300.0,
+    "PCIE": 250.0,
+}
+
 # HBM2 NDIV bounds (f_hbm = 13.5 * NDIV MHz)
 HBM_STEP_MHZ = 13.5
 HBM_STOCK_NDIV = 65          # 877.5 MHz
 HBM_SAFE_MAX_NDIV = 82       # 1107.0 MHz (Tesla V100S factory spec)
-HBM_EXP_MAX_NDIV = 86        # 1161.0 MHz (experimental cliff probing only)
+HBM_EXP_MAX_NDIV = 84        # 1134.0 MHz (experimental cliff probing ceiling only)
 HBM_UNLOCK_THRESHOLD_MHZ = 900.0
 
 # AVFS NAFLL post-divider M domains (stock word: tag=0xB9, P=1, M=27; f_eff = f_pmu * 27 / M)
 NAFLL_STOCK_M = 27
-NAFLL_MIN_M = 22
+NAFLL_MIN_M = 23             # Non-SM domains (xbar0/xbarE/video)
+NAFLL_SM_MIN_M = 25          # Stricter floor for SM domain (M<=24 causes immediate low-rail hangs)
 NAFLL_MAX_M = 27
+NAFLL_EXPECTED_UPPER16 = 0xB901  # Expected tag=0xB9, P=1 before touching low byte
 NAFLL_DOMAINS = {
     "sm": (0x132A04, 0x132A50),
     "xbar0": (0x136404, 0x136450),
@@ -121,52 +148,41 @@ GPC_STATUS_BASE = 0x021C38
 RM_G503_POWER_WAR_CL = 22_687_965
 
 MAX_SAFE_PL_SXM2_W = 350     # Conservative ceiling for liquid/high-airflow SXM2-16GB (4F only)
-MAX_EXTREME_PL_SXM2_W = 450  # Opt-in extreme SXM2 liquid-cooling ceiling (4F only, --allow-high-power)
-MAX_SAFE_PL_PCIE_W = 250     # Never raise PCIe 8-pin/VRM 250 W limit by default
-MAX_EXTREME_PL_PCIE_W = 300  # Opt-in extreme PCIe ceiling (--allow-high-power)
+MAX_EXTREME_PL_SXM2_W = 380  # Hard opt-in maximum for dedicated liquid-cooled SXM2 (protects carrier/VRM)
+MAX_SAFE_PL_PCIE_W = 250     # Single 8-pin + PCIe slot hard electrical limit
+MAX_EXTREME_PL_PCIE_W = 250  # NEVER exceed 250 W on single-connector PCIe V100
 
 VBIOS_STOCK_CEIL_MHZ = 1912
 VBIOS_EXTREME_MAX_MHZ = 2500
 
-# Verified VFE voltage-curve unlock presets for 88.00.4F.00.09 (requires --unlock-vfe --i-understand-risk).
+# Hardened opt-in VFE presets for 88.00.4F.00.09 (requires --i-understand-risk).
+# CRITICAL HARDWARE SAFETY POLICY:
+#   - NEVER exceed NVIDIA's own stock 1,125,000 uV (1.125 V) eq2 rail ceiling or 1.175 V rail max.
+#   - NEVER weaken NVIDIA's stock -1,093.75 uV/C thermal voltage derating slope (prevents hot-carrier aging).
 # Stock 4F VFE values:
-#   rail_max=1,175,000 uV (@0x316E2)
+#   rail_max = 1,175,000 uV (@0x316E2) -> KEPT UNTOUCHED
 #   slot0 eq0 = {lo=1,025,000, hi=1,068,750, c0=1,139,843.75, slope=-1,093.75 uV/C} (@0x3178F..0x3179E)
-#   eq2 rail ceiling x3 = 1,125,000 uV (@0x317BF, 0x317C3, 0x317C7)
+#   eq2 rail ceiling x3 = 1,125,000 uV (@0x317BF, 0x317C3, 0x317C7) -> KEPT UNTOUCHED
 #   eq17 freq->V linear = {c0=0.0, c1=0.010074686} (@0x3192F, 0x31933)
+STOCK_4F_THERMAL_DERATING_UV_C = -1093.75
 VFE_PRESETS_4F = {
     "mild": {
-        "description": "Mild VFE lift (~1.15 V rail cap, gentler thermal derating -500 uV/C)",
-        "rail_max_uv": 1_200_000.0,
-        "eq0_lo_uv": 1_075_000.0,
-        "eq0_hi_uv": 1_150_000.0,
-        "eq0_c0_uv": 1_180_000.0,
-        "eq0_slope_uv_c": -500.0,
-        "eq2_uv": 1_150_000.0,
-        "eq17_c0": -450.0,
-        "eq17_c1": 0.0106,
+        "description": "Mild cool-die VFE lift (1.100 V cap, <= stock 1.125 V eq2 ceiling, 100% factory -1093.75 uV/C thermal derating)",
+        "eq0_lo_uv": 1_050_000.0,
+        "eq0_hi_uv": 1_100_000.0,
+        "eq0_c0_uv": 1_155_000.0,
+        "eq0_slope_uv_c": STOCK_4F_THERMAL_DERATING_UV_C,
+        "eq17_c0": -200.0,
+        "eq17_c1": 0.0103,
     },
     "high": {
-        "description": "High VFE lift (~1.20 V rail cap, reduced thermal derating -250 uV/C)",
-        "rail_max_uv": 1_250_000.0,
-        "eq0_lo_uv": 1_100_000.0,
-        "eq0_hi_uv": 1_206_250.0,
-        "eq0_c0_uv": 1_230_000.0,
-        "eq0_slope_uv_c": -250.0,
-        "eq2_uv": 1_206_250.0,
-        "eq17_c0": -800.0,
-        "eq17_c1": 0.0110,
-    },
-    "ladp20": {
-        "description": "Full VFE unlock (VID grid top 1.24375 V / 1.2755 V clamp, -100 uV/C derating; liquid cooling required)",
-        "rail_max_uv": 1_282_000.0,
-        "eq0_lo_uv": 1_125_000.0,
-        "eq0_hi_uv": 1_275_500.0,
-        "eq0_c0_uv": 1_290_000.0,
-        "eq0_slope_uv_c": -100.0,
-        "eq2_uv": 1_275_500.0,
-        "eq17_c0": -1123.7894287109375,
-        "eq17_c1": 0.011374999769032001,
+        "description": "Max-factory-rail VFE lift (1.125 V cap matching stock eq2 ceiling, 100% factory -1093.75 uV/C thermal derating; liquid cooling recommended)",
+        "eq0_lo_uv": 1_068_750.0,
+        "eq0_hi_uv": 1_125_000.0,
+        "eq0_c0_uv": 1_170_000.0,
+        "eq0_slope_uv_c": STOCK_4F_THERMAL_DERATING_UV_C,
+        "eq17_c0": -400.0,
+        "eq17_c1": 0.01055,
     },
 }
 
@@ -174,6 +190,7 @@ VBIOS_SPECS = {
     "88.00.4F.00.09": {
         "pci_id": "10de:1db1",
         "sku": "V100-SXM2-16GB",
+        "bit_b_ver_hex": "004f008809",
         "clock_base": 0x30B00,
         "tlv_offs": (0x0748D, 0x074F9, 0x07514, 0x0752F),
         "slot14_off": 0x318E7,
@@ -184,9 +201,7 @@ VBIOS_SPECS = {
         "rm_pl_clamped": False,
         "vn_tails": (0x0E3FF, 0x3DDFF),
         "vfe_offsets": {
-            "rail_max": 0x316E2,
             "eq0": 0x3178F,
-            "eq2": (0x317BF, 0x317C3, 0x317C7),
             "eq17": 0x3192F,
         },
         "vfe_asserts": [
@@ -198,6 +213,7 @@ VBIOS_SPECS = {
             ("vfe_eq17", 0x3192F, "000000004c10253c"),
         ],
         "asserts": [
+            ("rom_sig", 0x00000, "55aa"),
             ("tlv1",   0x0748D, "7807"),
             ("tlv2",   0x074F9, "7807"),
             ("tlv3",   0x07514, "7807"),
@@ -214,6 +230,7 @@ VBIOS_SPECS = {
     "88.00.13.00.02": {
         "pci_id": "10de:1db1",
         "sku": "V100-SXM2-16GB",
+        "bit_b_ver_hex": "0013008802",
         "clock_base": 0x30500,
         "tlv_offs": (0x0745D, 0x074C9, 0x074E4, 0x074FF),
         "slot14_off": 0x312CE,
@@ -231,6 +248,7 @@ VBIOS_SPECS = {
         "vfe_offsets": None,
         "vfe_asserts": [],
         "asserts": [
+            ("rom_sig", 0x00000, "55aa"),
             ("tlv1",   0x0745D, "7807"),
             ("tlv2",   0x074C9, "7807"),
             ("tlv3",   0x074E4, "7807"),
@@ -247,6 +265,7 @@ VBIOS_SPECS = {
     "88.00.7E.00.03": {
         "pci_id": "10de:1db6",
         "sku": "V100-PCIE-32GB",
+        "bit_b_ver_hex": "007e008803",
         "clock_base": 0x32300,
         "tlv_offs": (0x074AD, 0x07519, 0x07534, 0x0754F),
         "slot14_off": 0x3314F,
@@ -259,6 +278,7 @@ VBIOS_SPECS = {
         "vfe_offsets": None,
         "vfe_asserts": [],
         "asserts": [
+            ("rom_sig", 0x00000, "55aa"),
             ("tlv1",   0x074AD, "7807"),
             ("tlv2",   0x07519, "7807"),
             ("tlv3",   0x07534, "7807"),

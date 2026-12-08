@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "volta-doctor"
-version = "0.1.0"
+version = "0.1.1"
 description = "Comprehensive diagnostics, Zero-SBE HBM2 silicon-yield prober, zero-flash Soft-vBIOS/HBM2/NAFLL unlock suite, and real-time thermal/ECC guard for NVIDIA Tesla V100 (GV100)."
 readme = "README.md"
 license = { file = "LICENSE" }

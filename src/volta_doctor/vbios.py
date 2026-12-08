@@ -1,15 +1,18 @@
 """Zero-Flash, Zero-rmmod Per-GPU Native Soft-vBIOS Engine for NVIDIA Tesla V100 (GV100).
 
-Reads each GPU's own BAR0 PROM (0x300000) read-only, validates stock byte assertions,
-patches ONLY explicitly requested fields, recomputes prefix zero-sum checksum tails,
-and stages the resulting blob into `/proc/driver/nvidia/gpus/<BDF>/registry` (`vbios=...`).
+Reads each GPU's own BAR0 PROM (0x300000) read-only, validates stock byte assertions
+(including PCI ROM magic 0x55AA and BIT 'B' binary version bytes), patches ONLY
+explicitly requested fields, recomputes prefix zero-sum checksum tails, and stages
+the resulting blob into `/proc/driver/nvidia/gpus/<BDF>/registry` (`vbios=...`).
 
-Zero SPI flash writes. A reboot immediately reverts to the untouched physical EEPROM.
-
-Supported native VBIOS families:
-  - 88.00.4F.00.09 (V100-SXM2-16GB, 10de:1db1): clock 1912..2500 MHz, PL 300..350W (450W opt-in), optional VFE presets
-  - 88.00.13.00.02 (V100-SXM2-16GB, 10de:1db1): clock 1912..2500 MHz, PL 300W (RM driver clamps CL<22,687,965 to 300W)
-  - 88.00.7E.00.03 (V100-PCIE-32GB, 10de:1db6): clock 1912..2500 MHz, PL 250W (300W opt-in)
+Hardware Safety Guarantees:
+  - Zero SPI flash writes; reboot cleanly reverts to factory EEPROM.
+  - Per-card live PROM fingerprint + version verified on EVERY cache load so swapping
+    GPUs into the same PCIe slot can NEVER load a mismatched VBIOS or break InfoROM/ECC.
+  - Config files (`/etc/volta-doctor/vbios.conf`) NEVER silently bypass risk gates for
+    high-power (>350W) or extreme clock/VFE patches.
+  - VFE presets never exceed NVIDIA's factory 1.125 V eq2 ceiling and never weaken
+    NVIDIA's factory -1093.75 uV/C thermal voltage derating slope.
 """
 
 from __future__ import annotations
@@ -29,6 +32,7 @@ from .constants import (
     PROM_READ_LEN,
     RM_G503_POWER_WAR_CL,
     SOFT_VBIOS_SUPPORTED_PCI_IDS,
+    STOCK_4F_THERMAL_DERATING_UV_C,
     VBIOS_CACHE_DIR,
     VBIOS_CONF_PATH,
     VBIOS_EXTREME_MAX_MHZ,
@@ -51,11 +55,12 @@ class VbiosPlanEntry:
 
 
 def parse_vbios_metadata(raw: bytes) -> dict:
-    """Extract version string, BIT 'i' changelist, board project/SKU, and card fingerprint from PROM bytes."""
+    """Extract version string, BIT 'B' binary version, BIT 'i' changelist, SKU, and card fingerprint."""
     ver = raw[0xC1:0xCF].decode("ascii", errors="replace").upper().strip("\x00 ")
     cl = None
     build_date = None
     project = None
+    bit_b_ver_hex = None
     bit_idx = raw.find(b"\xFF\xB8BIT\x00")
     if bit_idx >= 0 and bit_idx + 12 <= len(raw):
         hdr_sz = raw[bit_idx + 8]
@@ -66,21 +71,21 @@ def parse_vbios_metadata(raw: bytes) -> dict:
             if p + (i + 1) * tok_sz > len(raw):
                 break
             tid, _tver, dsz, dptr = struct.unpack_from("<BBHH", raw, p + i * tok_sz)
-            if tid == ord("i") and dptr + dsz <= len(raw) and dsz >= 0x40:
+            if tid == ord("B") and dptr + 5 <= len(raw) and dsz >= 5:
+                bit_b_ver_hex = raw[dptr : dptr + 5].hex()
+            elif tid == ord("i") and dptr + dsz <= len(raw) and dsz >= 0x40:
                 blk = raw[dptr : dptr + dsz]
                 cl = struct.unpack_from("<I", blk, 0x07)[0]
                 build_date = blk[0x0F:0x17].decode("ascii", errors="replace").strip("\x00 ")
                 proj_raw = blk[0x34:0x3C].decode("ascii", errors="replace").strip("\x00 ")
                 if proj_raw.isprintable() and len(proj_raw) >= 4:
                     project = proj_raw
-                break
 
-    # Per-card identity digest over InfoROM/tail area (0x3E400..0x50000) so swapping a GPU
-    # into the same PCI slot invalidates stale cached blobs automatically.
     tail_fp = hashlib.sha256(raw[0x3E400:PROM_READ_LEN]).hexdigest()[:16]
     rm_pl_war = bool(project and project.startswith("G5030201") and cl is not None and cl < RM_G503_POWER_WAR_CL)
     return {
         "version": ver,
+        "bit_b_ver_hex": bit_b_ver_hex,
         "cl": cl,
         "build_date": build_date,
         "project": project,
@@ -94,6 +99,30 @@ def dump_prom_readonly(bdf: str) -> bytes:
     """Read 320 KiB BAR0 PROM strictly read-only with PMC_BOOT_0 canary checks."""
     with open_bar0(bdf, writable=False) as bar0:
         return bar0.read_slice(PROM_BASE, PROM_READ_LEN)
+
+
+def read_prom_identity(bdf: str, retries: int = 3) -> Tuple[str, str]:
+    """Quickly read live VBIOS version and InfoROM tail fingerprint from physical BAR0 PROM.
+
+    Prevents stale cache reuse if a different physical GPU was swapped into the same PCI slot.
+    """
+    last_err: Optional[Exception] = None
+    for _ in range(retries):
+        try:
+            with open_bar0(bdf, writable=False) as bar0:
+                head1 = bar0.read_slice(PROM_BASE, 0x100)
+                tail1 = bar0.read_slice(PROM_BASE + 0x3E400, PROM_READ_LEN - 0x3E400)
+                head2 = bar0.read_slice(PROM_BASE, 0x100)
+                tail2 = bar0.read_slice(PROM_BASE + 0x3E400, PROM_READ_LEN - 0x3E400)
+                if head1 != head2 or tail1 != tail2:
+                    raise RuntimeError(f"{bdf}: unstable live PROM identity read")
+                ver = head1[0xC1:0xCF].decode("ascii", errors="replace").upper().strip("\x00 ")
+                fp = hashlib.sha256(tail1).hexdigest()[:16]
+                return ver, fp
+        except Exception as exc:
+            last_err = exc
+            time.sleep(0.15)
+    raise RuntimeError(f"{bdf}: failed reading live PROM identity: {last_err}")
 
 
 def dump_prom_verified(bdf: str, retries: int = 5) -> bytes:
@@ -123,10 +152,7 @@ def patch_native_prom(
     allow_high_power: bool = False,
     allow_extreme: bool = False,
 ) -> Tuple[bytes, dict]:
-    """Patch a native V100 PROM image in memory with strict assertions and zero-sum tail fixups.
-
-    Returns (patched_bytes, info_dict).
-    """
+    """Patch a native V100 PROM image in memory with strict assertions and zero-sum tail fixups."""
     if len(raw) != PROM_READ_LEN:
         raise ValueError(f"{bdf}: unexpected PROM length {len(raw)} != {PROM_READ_LEN}")
 
@@ -137,6 +163,13 @@ def patch_native_prom(
     spec = VBIOS_SPECS[ver]
     if spec["pci_id"] != pci_id.lower():
         raise RuntimeError(f"{bdf}: PCI ID {pci_id} != expected {spec['pci_id']} for {ver}")
+
+    # Verify binary BIT 'B' version header if BIT table is present
+    want_bit_b = spec.get("bit_b_ver_hex")
+    if want_bit_b and meta["bit_b_ver_hex"] != want_bit_b:
+        raise RuntimeError(
+            f"{bdf} ({ver}): BIT 'B' binary version mismatch: got={meta['bit_b_ver_hex']} want={want_bit_b}"
+        )
 
     # Validate clock ceiling bounds
     if clock_mhz < VBIOS_STOCK_CEIL_MHZ or clock_mhz > VBIOS_EXTREME_MAX_MHZ:
@@ -156,8 +189,10 @@ def patch_native_prom(
         extra = ""
         if spec.get("rm_pl_clamped"):
             extra = f" — {spec.get('rm_pl_note', '')}"
+        elif spec["safe_max_pl_w"] == spec["extreme_max_pl_w"] == stock_pl:
+            extra = " — hard hardware electrical limit (connector/VRM safety cap)"
         elif pl_w <= spec["extreme_max_pl_w"]:
-            extra = " (pass --allow-high-power --i-understand-risk for liquid-cooled high-power ceiling)"
+            extra = " (pass --allow-high-power --i-understand-risk for dedicated liquid-cooled ceiling)"
         raise ValueError(
             f"{bdf} ({ver}): requested PL={pl_w}W outside allowed range [{stock_pl}, {max_pl}]W{extra}"
         )
@@ -165,11 +200,15 @@ def patch_native_prom(
     # Validate VFE unlock preset
     if vfe_preset is not None:
         if not allow_extreme:
-            raise ValueError(f"{bdf}: VFE voltage curve unlock requires allow_extreme / --i-understand-risk")
+            raise ValueError(f"{bdf}: VFE voltage curve lift requires allow_extreme / --i-understand-risk")
         if spec.get("vfe_offsets") is None or ver != "88.00.4F.00.09":
-            raise ValueError(f"{bdf} ({ver}): VFE curve unlock is only verified on 88.00.4F.00.09")
+            raise ValueError(f"{bdf} ({ver}): VFE curve lift is only verified on 88.00.4F.00.09")
         if vfe_preset not in VFE_PRESETS_4F:
             raise ValueError(f"{bdf}: unknown VFE preset {vfe_preset!r}; choose from {sorted(VFE_PRESETS_4F)}")
+        vp = VFE_PRESETS_4F[vfe_preset]
+        # Hard safety invariants: never exceed factory 1.125 V eq2 cap, never weaken thermal derating
+        if vp["eq0_hi_uv"] > 1_125_000.0 or vp["eq0_slope_uv_c"] > STOCK_4F_THERMAL_DERATING_UV_C:
+            raise AssertionError(f"VFE preset {vfe_preset!r} violates hard voltage/thermal-derating safety invariant")
 
     # Assert all stock bytes before touching anything
     for name, off, want_hex in spec["asserts"]:
@@ -216,11 +255,10 @@ def patch_native_prom(
         pl_mw = pl_w * 1000
         struct.pack_into("<II", buf, spec["power_off"], pl_mw, pl_mw)
 
-    # 4) Optionally patch VFE voltage rail/curve equations (88.00.4F.00.09 only, opt-in)
+    # 4) Optionally patch VFE eq0/eq17 ONLY (eq2 1.125 V ceiling, rail_max 1.175 V, and -1093.75 uV/C slope untouched!)
     if vfe_preset is not None:
         vp = VFE_PRESETS_4F[vfe_preset]
         vo = spec["vfe_offsets"]
-        struct.pack_into("<f", buf, vo["rail_max"], vp["rail_max_uv"])
         struct.pack_into(
             "<ffff",
             buf,
@@ -230,8 +268,6 @@ def patch_native_prom(
             vp["eq0_c0_uv"],
             vp["eq0_slope_uv_c"],
         )
-        for eq2_off in vo["eq2"]:
-            struct.pack_into("<f", buf, eq2_off, vp["eq2_uv"])
         struct.pack_into("<ff", buf, vo["eq17"], vp["eq17_c0"], vp["eq17_c1"])
 
     # 5) Recompute prefix zero-sum checksum tails in strictly ascending order
@@ -256,20 +292,49 @@ def patch_native_prom(
     return patched, info
 
 
-def read_vbios_conf(conf_path: Path, devs: Dict[str, Dict[str, str]]) -> Dict[str, VbiosPlanEntry]:
+def read_vbios_conf(
+    conf_path: Path,
+    devs: Dict[str, Dict[str, str]],
+    *,
+    allow_high_power: bool = False,
+    allow_extreme: bool = False,
+) -> Dict[str, VbiosPlanEntry]:
     """Parse `/etc/volta-doctor/vbios.conf`.
 
-    Line format:
-      <BDF | ALL_V100 | ALL_SXM2> [PL_W] [clock=<MHz>] [vfe=<mild|high|ladp20>]
+    Config files NEVER silently bypass risk gates: opt-in extreme/high-power settings require
+    either CLI `--i-understand-risk` (and `--allow-high-power`) or an explicit line
+    `I_UNDERSTAND_RISK=YES` in the config file.
     """
     eligible = {b: d for b, d in devs.items() if d["pci_id"] in SOFT_VBIOS_SUPPORTED_PCI_IDS}
     if not conf_path.is_file():
         return {b: VbiosPlanEntry(bdf=b) for b in eligible}
 
+    file_ack_risk = False
+    file_ack_hp = False
     plan: Dict[str, VbiosPlanEntry] = {}
-    for raw_ln in conf_path.read_text(encoding="utf-8").splitlines():
+
+    raw_lines = conf_path.read_text(encoding="utf-8").splitlines()
+    for raw_ln in raw_lines:
         ln = raw_ln.strip()
         if not ln or ln.startswith("#"):
+            continue
+        up = ln.upper()
+        if up == "I_UNDERSTAND_RISK=YES":
+            file_ack_risk = True
+            continue
+        if up == "ALLOW_HIGH_POWER=YES":
+            file_ack_hp = True
+            continue
+
+    eff_extreme = allow_extreme or file_ack_risk
+    eff_hp = (allow_high_power and allow_extreme) or (file_ack_hp and file_ack_risk)
+
+    for raw_ln in raw_lines:
+        ln = raw_ln.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        up = ln.upper()
+        if up in ("I_UNDERSTAND_RISK=YES", "ALLOW_HIGH_POWER=YES"):
             continue
         parts = ln.split()
         tok = parts[0].upper()
@@ -286,47 +351,27 @@ def read_vbios_conf(conf_path: Path, devs: Dict[str, Dict[str, str]]) -> Dict[st
             elif p.startswith("vfe="):
                 vfe_preset = p[4:].strip().lower() or None
 
-        allow_extreme = (clock_mhz > VBIOS_STOCK_CEIL_MHZ) or (vfe_preset is not None)
-        allow_hp = (pl_w is not None and pl_w > 350)
+        def _mk(bdf: str) -> VbiosPlanEntry:
+            return VbiosPlanEntry(
+                bdf=bdf,
+                clock_mhz=clock_mhz,
+                pl_w=pl_w,
+                vfe_preset=vfe_preset,
+                allow_high_power=eff_hp,
+                allow_extreme=eff_extreme,
+            )
 
         if tok in ("ALL", "ALL_V100"):
             for b in eligible:
-                plan.setdefault(
-                    b,
-                    VbiosPlanEntry(
-                        bdf=b,
-                        clock_mhz=clock_mhz,
-                        pl_w=pl_w,
-                        vfe_preset=vfe_preset,
-                        allow_high_power=allow_hp,
-                        allow_extreme=allow_extreme,
-                    ),
-                )
+                plan.setdefault(b, _mk(b))
         elif tok == "ALL_SXM2":
             for b, d in eligible.items():
                 if d["pci_id"] == "10de:1db1":
-                    plan.setdefault(
-                        b,
-                        VbiosPlanEntry(
-                            bdf=b,
-                            clock_mhz=clock_mhz,
-                            pl_w=pl_w,
-                            vfe_preset=vfe_preset,
-                            allow_high_power=allow_hp,
-                            allow_extreme=allow_extreme,
-                        ),
-                    )
+                    plan.setdefault(b, _mk(b))
         else:
             bdf = norm_bdf(parts[0])
             if bdf in eligible:
-                plan[bdf] = VbiosPlanEntry(
-                    bdf=bdf,
-                    clock_mhz=clock_mhz,
-                    pl_w=pl_w,
-                    vfe_preset=vfe_preset,
-                    allow_high_power=allow_hp,
-                    allow_extreme=allow_extreme,
-                )
+                plan[bdf] = _mk(bdf)
     return plan
 
 
@@ -336,8 +381,9 @@ def load_cached_payload(
     *,
     manifest_path: Path = VBIOS_MANIFEST_PATH,
     live_fingerprint: Optional[str] = None,
+    live_ver: Optional[str] = None,
 ) -> Optional[Tuple[bytes, dict]]:
-    """Load a SHA-256 verified cached soft-vBIOS payload if metadata & card fingerprint match."""
+    """Load a SHA-256 verified cached soft-vBIOS payload if metadata, version & card fingerprint match."""
     if not manifest_path.is_file():
         return None
     man = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -347,14 +393,27 @@ def load_cached_payload(
     ver = rec.get("ver")
     if ver not in VBIOS_SPECS:
         return None
-    want_pl = entry_plan.pl_w if entry_plan.pl_w is not None else VBIOS_SPECS[ver]["stock_pl_w"]
-    if rec.get("pl_w", VBIOS_SPECS[ver]["stock_pl_w"]) != want_pl:
+    if live_ver is not None and ver != live_ver:
+        return None
+    if live_fingerprint is not None and rec.get("card_fingerprint") != live_fingerprint:
+        return None
+
+    spec = VBIOS_SPECS[ver]
+    want_pl = entry_plan.pl_w if entry_plan.pl_w is not None else spec["stock_pl_w"]
+    # Re-enforce safety bounds even on cached blobs so old/tampered cache can never bypass caps
+    max_pl = spec["extreme_max_pl_w"] if entry_plan.allow_high_power else spec["safe_max_pl_w"]
+    if want_pl < spec["stock_pl_w"] or want_pl > max_pl:
+        return None
+    if entry_plan.clock_mhz > VBIOS_STOCK_CEIL_MHZ and not entry_plan.allow_extreme:
+        return None
+    if entry_plan.vfe_preset is not None and (not entry_plan.allow_extreme or entry_plan.vfe_preset not in VFE_PRESETS_4F):
+        return None
+
+    if rec.get("pl_w", spec["stock_pl_w"]) != want_pl:
         return None
     if rec.get("clock_mhz", VBIOS_STOCK_CEIL_MHZ) != entry_plan.clock_mhz:
         return None
     if rec.get("vfe_preset") != entry_plan.vfe_preset:
-        return None
-    if live_fingerprint is not None and rec.get("card_fingerprint") != live_fingerprint:
         return None
 
     blob_path = Path(rec.get("path", ""))
@@ -380,7 +439,7 @@ def save_cached_payload(
     blob_path = cache_dir / safe_name
     blob_path.write_bytes(payload)
     try:
-        os.chmod(blob_path, 0o644)
+        os.chmod(blob_path, 0o600)
     except OSError:
         pass
 
@@ -395,7 +454,7 @@ def save_cached_payload(
     tmp.write_text(json.dumps(man, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(tmp, manifest_path)
     try:
-        os.chmod(manifest_path, 0o644)
+        os.chmod(manifest_path, 0o600)
     except OSError:
         pass
 
@@ -420,7 +479,7 @@ def apply_vbios_plan(
     refresh_cache: bool = False,
     use_cache: bool = True,
 ) -> List[dict]:
-    """Build (or load cached) native per-GPU Soft-vBIOS payloads and stage into procfs registry."""
+    """Build (or load fingerprint-verified cached) native Soft-vBIOS payloads and stage into procfs."""
     if not dry_run:
         require_root("Staging Soft-vBIOS into /proc/driver/nvidia/gpus/<BDF>/registry")
     devs = discover_v100_pci()
@@ -438,7 +497,14 @@ def apply_vbios_plan(
 
         cached = None
         if use_cache and not refresh_cache:
-            cached = load_cached_payload(ep, pci_id)
+            # ALWAYS verify physical GPU PROM version + InfoROM fingerprint before trusting cache!
+            live_ver, live_fp = read_prom_identity(ep.bdf)
+            cached = load_cached_payload(
+                ep,
+                pci_id,
+                live_fingerprint=live_fp,
+                live_ver=live_ver,
+            )
 
         if cached is not None:
             payload, info = cached

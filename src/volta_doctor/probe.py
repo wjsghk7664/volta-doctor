@@ -19,16 +19,17 @@ from __future__ import annotations
 import ctypes as C
 import hashlib
 import math
+import signal
 import struct
 import threading
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from .constants import HBM_STOCK_NDIV
+from .constants import HBM_EXP_MAX_NDIV, HBM_SAFE_MAX_NDIV, HBM_STOCK_NDIV
 from .hbm import ndiv_to_mhz, set_hbm_ndiv, write_hbm_conf
 from .ptx_kernels import PTX_SM70_SUITE
-from .utils import count_dmesg_xids, norm_bdf, query_nvidia_smi
+from .utils import count_dmesg_xids, norm_bdf, query_compute_apps, query_nvidia_smi
 
 
 class CudaDriver:
@@ -137,6 +138,47 @@ def _get_gpu_snap(bdf: str) -> dict:
     raise RuntimeError(f"{nb}: GPU not found in nvidia-smi")
 
 
+def _eff_temp(g: dict) -> int:
+    tg = int(g.get("temp_gpu_c", 0))
+    tm = int(g.get("temp_hbm_c", -1))
+    return max(tg, tm) if tm > 0 else tg
+
+
+def _preflight_probe_gpu(
+    bdf: str,
+    *,
+    require_idle: bool = False,
+    max_temp_c: Optional[int] = None,
+) -> dict:
+    """Validate GPU model, ECC health, idle state, and initial temperature before stressing."""
+    nb = norm_bdf(bdf)
+    pre = _get_gpu_snap(nb)
+    if "V100" not in pre.get("name", ""):
+        raise RuntimeError(f"{nb}: unsupported GPU '{pre.get('name')}' — volta-doctor probe requires Tesla V100 (SM 7.0)")
+    if int(pre.get("vol_dbe", 0)) > 0 or str(pre.get("ret_pending", "No")) == "Yes":
+        raise RuntimeError(
+            f"{nb}: refusing stress probe due to unhealthy ECC "
+            f"(vol_dbe={pre.get('vol_dbe')}, ret_pending={pre.get('ret_pending')})"
+        )
+    if max_temp_c is not None:
+        if not (40 <= max_temp_c <= 80):
+            raise ValueError(f"max_temp_c={max_temp_c}C outside safe V100 probe range [40, 80] C")
+        eff0 = _eff_temp(pre)
+        if eff0 >= max_temp_c:
+            raise RuntimeError(
+                f"{nb}: initial temp (GPU={pre.get('temp_gpu_c')}C, HBM={pre.get('temp_hbm_c')}C) "
+                f"already >= max_temp_c={max_temp_c}C; cool down before probing"
+            )
+    if require_idle:
+        apps = [a for a in query_compute_apps() if a["bdf"] == nb]
+        if apps:
+            pids = ", ".join(str(a["pid"]) for a in apps)
+            raise RuntimeError(
+                f"{nb}: active compute process(es) detected (pid={pids}) — refusing destructive VRAM stress probe"
+            )
+    return pre
+
+
 def compute_recommended_ndiv(
     highest_clean_ndiv: int,
     cliff_ndiv: Optional[int],
@@ -162,7 +204,7 @@ def compute_recommended_ndiv(
 def run_compute_gate(bdf: str, *, fp32_iters: int = 40_000, hmma_iters: int = 80_000) -> dict:
     """Run deterministic 4-kernel compute/L2/HBM integrity gate and measure TFLOPS + GB/s."""
     nb = norm_bdf(bdf)
-    pre = _get_gpu_snap(nb)
+    pre = _preflight_probe_gpu(nb, require_idle=False)
     xid0 = count_dmesg_xids(nb)
     cu = CudaDriver(nb)
     ptrs: List[C.c_uint64] = []
@@ -253,34 +295,49 @@ def run_hbm_soak(
     verbose: bool = True,
 ) -> dict:
     """Run worst-case multi-pattern + bank-conflict hammer + pulsed HMMA di/dt HBM2 soak."""
+    if duration_sec <= 0.0:
+        raise ValueError(f"duration_sec={duration_sec} must be > 0")
     nb = norm_bdf(bdf)
-    pre = _get_gpu_snap(nb)
+    pre = _preflight_probe_gpu(nb, require_idle=True, max_temp_c=max_temp_c)
     xid0 = count_dmesg_xids(nb)
 
     # Default VRAM footprint: ~80% of total VRAM (12 GiB on 16GB V100, 24 GiB on 32GB V100)
     total_gib = pre["mem_total_mib"] / 1024.0
-    use_gib = gib if gib is not None else (24.0 if total_gib >= 28.0 else 12.0)
+    max_gib = max(0.5, total_gib - 1.5)
+    use_gib = gib if gib is not None else min(max_gib, 24.0 if total_gib >= 28.0 else 12.0)
+    if not (0.5 <= use_gib <= max_gib):
+        raise ValueError(
+            f"{nb}: requested gib={use_gib} outside safe range [0.5, {max_gib:.1f}] GiB (total={total_gib:.1f} GiB)"
+        )
     half_bytes = int((use_gib * (1024**3)) // 2)
     half_vec4 = (half_bytes // 16) & ~255
+    if half_vec4 < 256:
+        raise ValueError(f"{nb}: VRAM footprint too small (half_vec4={half_vec4})")
     half_bytes = half_vec4 * 16
 
     # Largest power-of-2 vec4 count fitting inside half_vec4 for bijective bank-conflict hammer
     pow2_vec4 = 1 << int(math.floor(math.log2(half_vec4)))
     bh_mask = pow2_vec4 - 1
 
-    # Background 1 Hz ECC/temp watchdog thread so SBE/DBE is caught mid-cycle
+    # Background 1 Hz ECC + dual GPU/HBM temperature watchdog thread so SBE/DBE/overheat is caught mid-cycle
     abort_evt = threading.Event()
     abort_reason: List[str] = []
-    peak_temp = pre["temp_gpu_c"]
-    peak_power = pre["power_draw_w"]
+    peak_temp_gpu = int(pre["temp_gpu_c"])
+    peak_temp_hbm = int(pre["temp_hbm_c"]) if int(pre["temp_hbm_c"]) > 0 else 0
+    peak_power = float(pre["power_draw_w"])
 
     def _monitor() -> None:
-        nonlocal peak_temp, peak_power
+        nonlocal peak_temp_gpu, peak_temp_hbm, peak_power
         while not abort_evt.is_set():
             try:
                 g = _get_gpu_snap(nb)
-                peak_temp = max(peak_temp, g["temp_gpu_c"])
-                peak_power = max(peak_power, g["power_draw_w"])
+                tg = int(g["temp_gpu_c"])
+                tm = int(g["temp_hbm_c"])
+                eff_t = _eff_temp(g)
+                peak_temp_gpu = max(peak_temp_gpu, tg)
+                if tm > 0:
+                    peak_temp_hbm = max(peak_temp_hbm, tm)
+                peak_power = max(peak_power, float(g["power_draw_w"]))
                 sbe_d = g["vol_sbe"] - pre["vol_sbe"]
                 dbe_d = g["vol_dbe"] - pre["vol_dbe"]
                 if dbe_d > 0:
@@ -291,8 +348,9 @@ def run_hbm_soak(
                     abort_reason.append(f"SBE+{sbe_d}")
                     abort_evt.set()
                     return
-                if g["temp_gpu_c"] >= max_temp_c:
-                    abort_reason.append(f"TEMP={g['temp_gpu_c']}C>={max_temp_c}C")
+                if eff_t >= max_temp_c:
+                    hbm_s = f"/HBM={tm}C" if tm > 0 else ""
+                    abort_reason.append(f"TEMP_GPU={tg}C{hbm_s}>={max_temp_c}C")
                     abort_evt.set()
                     return
             except Exception:
@@ -402,8 +460,9 @@ def run_hbm_soak(
             cycles += 1
             if verbose and (cycles == 1 or cycles % 4 == 0):
                 el = time.monotonic() - t_start
+                hbm_str = f"/{peak_temp_hbm}C(HBM)" if peak_temp_hbm > 0 else ""
                 print(
-                    f"  [{nb} cyc={cycles:02d} t={el:5.1f}s] PeakT={peak_temp}C PeakP={peak_power:.0f}W "
+                    f"  [{nb} cyc={cycles:02d} t={el:5.1f}s] PeakT={peak_temp_gpu}C{hbm_str} PeakP={peak_power:.0f}W "
                     f"Copy={copy_gbps_samples[-1]:.1f} Read={read_gbps_samples[-1]:.1f} GB/s "
                     f"Err={byte_errors} HMMA_Err={hmma_errors}",
                     flush=True,
@@ -424,15 +483,37 @@ def run_hbm_soak(
         if xid_d > 0:
             abort_reason.append(f"XID+{xid_d}")
 
-        passed = (byte_errors == 0 and hmma_errors == 0 and dbe_d == 0 and xid_d == 0 and (not zero_sbe or sbe_d == 0))
+        thermal_abort = any(r.startswith("TEMP") for r in abort_reason)
+        if dbe_d > 0:
+            failure_kind = "ecc_dbe"
+        elif byte_errors > 0:
+            failure_kind = "memory_error"
+        elif hmma_errors > 0:
+            failure_kind = "hmma_error"
+        elif xid_d > 0:
+            failure_kind = "xid"
+        elif zero_sbe and sbe_d > 0:
+            failure_kind = "ecc_sbe"
+        elif thermal_abort:
+            failure_kind = "thermal"
+        else:
+            failure_kind = "none"
+
+        passed = failure_kind == "none"
+        final_peak_gpu = max(peak_temp_gpu, int(post["temp_gpu_c"]))
+        post_hbm = int(post["temp_hbm_c"]) if int(post["temp_hbm_c"]) > 0 else 0
+        final_peak_hbm = max(peak_temp_hbm, post_hbm)
         return {
             "bdf": nb,
             "pass": passed,
+            "failure_kind": failure_kind,
             "cycles": cycles,
             "verified_gib": round(verified_bytes / (1024**3), 1),
             "duration_sec": round(time.monotonic() - t_start, 1),
-            "peak_temp_c": max(peak_temp, post["temp_gpu_c"]),
-            "peak_power_w": round(max(peak_power, post["power_draw_w"]), 1),
+            "peak_temp_c": max(final_peak_gpu, final_peak_hbm),
+            "peak_temp_gpu_c": final_peak_gpu,
+            "peak_temp_hbm_c": final_peak_hbm if final_peak_hbm > 0 else -1,
+            "peak_power_w": round(max(peak_power, float(post["power_draw_w"])), 1),
             "copy_gbps": round(sum(copy_gbps_samples) / len(copy_gbps_samples), 1) if copy_gbps_samples else 0.0,
             "read_gbps": round(sum(read_gbps_samples) / len(read_gbps_samples), 1) if read_gbps_samples else 0.0,
             "byte_errors": byte_errors,
@@ -464,8 +545,18 @@ def run_yield_cliff_probe(
     write_conf_path: Optional[Path] = None,
 ) -> dict:
     """Automated Zero-SBE HBM2 silicon-yield cliff finder with guard-band recommendation."""
+    max_allowed = HBM_EXP_MAX_NDIV if allow_experimental else HBM_SAFE_MAX_NDIV
+    if step_ndiv < 1:
+        raise ValueError(f"step_ndiv={step_ndiv} must be >= 1")
+    if guard_band < 1:
+        raise ValueError(f"guard_band={guard_band} must be >= 1")
+    if not (HBM_STOCK_NDIV <= start_ndiv <= max_ndiv <= max_allowed):
+        raise ValueError(
+            f"NDIV ladder [{start_ndiv}..{max_ndiv}] outside allowed bounds [{HBM_STOCK_NDIV}..{max_allowed}]"
+        )
+
     nb = norm_bdf(bdf)
-    init_gpu = _get_gpu_snap(nb)
+    init_gpu = _preflight_probe_gpu(nb, require_idle=True, max_temp_c=max_temp_c)
     rungs = list(range(start_ndiv, max_ndiv + 1, step_ndiv))
     if not rungs:
         raise ValueError(f"Empty NDIV ladder: start={start_ndiv}, max={max_ndiv}, step={step_ndiv}")
@@ -473,12 +564,21 @@ def run_yield_cliff_probe(
     results: List[dict] = []
     highest_clean = HBM_STOCK_NDIV
     cliff_ndiv: Optional[int] = None
+    thermal_limited = False
 
     print(
         f"[CLIFF PROBE] {nb} ({init_gpu['name']}, retired SBE/DBE={init_gpu['ret_sbe']}/{init_gpu['ret_dbe']}): "
-        f"rungs={rungs} ({ndiv_to_mhz(rungs[0]):.1f}..{ndiv_to_mhz(rungs[-1]):.1f} MHz), {rung_sec:.0f}s/rung, Zero-SBE=ON",
+        f"rungs={rungs} ({ndiv_to_mhz(rungs[0]):.1f}..{ndiv_to_mhz(rungs[-1]):.1f} MHz), {rung_sec:.0f}s/rung, "
+        f"MaxT={max_temp_c}C (GPU+HBM), Zero-SBE=ON",
         flush=True,
     )
+
+    prev_sigterm = None
+    if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
+        def _on_term(_signum, _frame):
+            raise KeyboardInterrupt("Received SIGTERM during cliff probe; restoring safe HBM2 clock")
+
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_term)
 
     try:
         for ndiv in rungs:
@@ -507,15 +607,25 @@ def run_yield_cliff_probe(
                     f"Copy={soak['copy_gbps']} Read={soak['read_gbps']} GB/s, PeakT={soak['peak_temp_c']}C, SBE+0/DBE+0",
                     flush=True,
                 )
+            elif soak["failure_kind"] == "thermal":
+                thermal_limited = True
+                print(
+                    f"  [THERMAL LIMIT] NDIV {ndiv} ({mhz:.1f} MHz) hit thermal ceiling ({soak['abort_reason']}) "
+                    f"— stopping ladder before silicon cliff (improve airflow/paste before pushing higher).",
+                    flush=True,
+                )
+                break
             else:
                 cliff_ndiv = ndiv
                 print(
-                    f"  [CLIFF] NDIV {ndiv} ({mhz:.1f} MHz) FAILED: {soak['abort_reason']} "
+                    f"  [CLIFF] NDIV {ndiv} ({mhz:.1f} MHz) FAILED ({soak['failure_kind']}): {soak['abort_reason']} "
                     f"(SBE+{soak['sbe_delta']} DBE+{soak['dbe_delta']} Err={soak['byte_errors']})",
                     flush=True,
                 )
                 break
     finally:
+        if prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
         rec_ndiv, rec_reason = compute_recommended_ndiv(
             highest_clean,
             cliff_ndiv,
@@ -523,9 +633,11 @@ def run_yield_cliff_probe(
             ret_dbe=init_gpu["ret_dbe"],
             guard_band=guard_band,
         )
+        if thermal_limited:
+            rec_reason += " [stopped early by thermal limit]"
         final_ndiv = rec_ndiv if apply_recommended else HBM_STOCK_NDIV
         try:
-            set_hbm_ndiv(nb, final_ndiv, allow_experimental=False, wait_idle_sec=5.0)
+            set_hbm_ndiv(nb, final_ndiv, allow_experimental=False, wait_idle_sec=5.0, force_live=True)
         except Exception as exc:
             print(f"  [WARN] failed setting final NDIV {final_ndiv}: {exc}; attempting stock restore", flush=True)
             try:
@@ -550,6 +662,7 @@ def run_yield_cliff_probe(
         "highest_clean_mhz": ndiv_to_mhz(highest_clean),
         "cliff_ndiv": cliff_ndiv,
         "cliff_mhz": ndiv_to_mhz(cliff_ndiv) if cliff_ndiv is not None else None,
+        "thermal_limited": thermal_limited,
         "recommended_ndiv": rec_ndiv,
         "recommended_mhz": ndiv_to_mhz(rec_ndiv),
         "reason": rec_reason,

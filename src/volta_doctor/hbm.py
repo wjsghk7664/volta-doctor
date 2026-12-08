@@ -1,9 +1,11 @@
 """Safe GV100 HBM2 PLL NDIV controller and 8-PLL 36-bit hardware clock meter.
 
-Safety invariants:
+Hardware Safety Invariants:
+  - Strict PCI ID allowlist (`V100_PCI_IDS`): refuses non-V100 GV100s (Titan V, Quadro GV100, V100S).
   - PMC_BOOT_0 == 0x140000A1 canary verified before/after every MMIO phase.
   - Forbidden write-only window [0x988000, 0x98C000) strictly guarded (0x98BC98 is write-only).
-  - Idle GPU verification (0 active CUDA memory/util settle) before live PLL reprogramming.
+  - Upward HBM2 overclocking ALWAYS requires an idle GPU (0 attached compute apps, mem <= 64 MiB, util <= 5%).
+    `force_live=True` is ONLY permitted when restoring downward (`ndiv <= cur_ndiv` or stock `65`).
   - ECC health gate: refuses overclocking if volatile DBE > 0 or retired_pages.pending == Yes.
   - 16-FBPA PLL lock polling + readback verification + 8-PLL 36-bit hardware counter metering.
   - Automatic rollback to previous coefficient on lock timeout or metering mismatch (>1.5 MHz).
@@ -30,7 +32,16 @@ from .constants import (
     HBM_STOCK_NDIV,
     HBMPLL_COEFF_MC,
 )
-from .utils import GuardedBar0, is_bus_err, norm_bdf, open_bar0, query_nvidia_smi, require_root
+from .utils import (
+    GuardedBar0,
+    discover_v100_pci,
+    is_bus_err,
+    norm_bdf,
+    open_bar0,
+    query_compute_apps,
+    query_nvidia_smi,
+    require_root,
+)
 
 
 def ndiv_to_mhz(ndiv: int) -> float:
@@ -144,6 +155,29 @@ def _program_coeff(bar0: GuardedBar0, coeff: int) -> float:
     return elapsed_ms
 
 
+def _check_gpu_idle(bdf: str, wait_idle_sec: float) -> dict:
+    deadline = time.monotonic() + max(0.0, wait_idle_sec)
+    last_gpu: Optional[dict] = None
+    last_apps: List[dict] = []
+    while True:
+        gpus = {g["bdf"]: g for g in query_nvidia_smi()}
+        if bdf not in gpus:
+            raise RuntimeError(f"{bdf}: GPU not found in nvidia-smi")
+        g = gpus[bdf]
+        apps = [a for a in query_compute_apps() if a["bdf"] == bdf]
+        last_gpu, last_apps = g, apps
+        if not apps and g["mem_used_mib"] <= 64 and g["util_gpu_pct"] <= 5:
+            return g
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.35)
+    assert last_gpu is not None
+    raise RuntimeError(
+        f"{bdf}: GPU not idle (apps={len(last_apps)}, util={last_gpu['util_gpu_pct']}%, "
+        f"mem={last_gpu['mem_used_mib']} MiB) — refusing live upward HBM2 clock switch"
+    )
+
+
 def set_hbm_ndiv(
     bdf: str,
     ndiv: int,
@@ -164,7 +198,14 @@ def set_hbm_ndiv(
         require_root("Programming HBM2 PLL NDIV via BAR0")
 
     nbdf = norm_bdf(bdf)
-    gpu = _wait_and_get_gpu(nbdf, ndiv, wait_idle_sec=wait_idle_sec, allow_busy=dry_run or force_live)
+    pci_devs = discover_v100_pci()
+    if nbdf not in pci_devs:
+        raise RuntimeError(f"{nbdf}: not a supported Tesla V100 PCI device (V100S/Titan V/Quadro GV100 excluded)")
+
+    gpus = {g["bdf"]: g for g in query_nvidia_smi()}
+    if nbdf not in gpus:
+        raise RuntimeError(f"{nbdf}: GPU not found in nvidia-smi")
+    gpu = gpus[nbdf]
     if "V100" not in gpu["name"] or "V100S" in gpu["name"]:
         raise RuntimeError(f"{nbdf}: unsupported GPU model '{gpu['name']}' (V100S already at 1107 MHz)")
     if ndiv > HBM_STOCK_NDIV and (gpu["vol_dbe"] > 0 or gpu["ret_pending"] == "Yes"):
@@ -195,6 +236,13 @@ def set_hbm_ndiv(
                 "lock_ms": 0.0,
                 "dry_run": dry_run,
             }
+
+        # CRITICAL SAFETY RULE:
+        # Never allow raising HBM2 frequency while GPU has active traffic!
+        # `force_live=True` is ONLY honored when stepping DOWNWARD (emergency restore/stepdown).
+        lowering_or_stock = (ndiv == HBM_STOCK_NDIV) or (ndiv < cur_ndiv)
+        if not dry_run and not (force_live and lowering_or_stock):
+            _check_gpu_idle(nbdf, wait_idle_sec=wait_idle_sec)
 
         if dry_run:
             return {
@@ -235,28 +283,6 @@ def set_hbm_ndiv(
             "lock_ms": round(lock_ms, 2),
             "dry_run": False,
         }
-
-
-def _wait_and_get_gpu(bdf: str, target_ndiv: int, *, wait_idle_sec: float, allow_busy: bool) -> dict:
-    deadline = time.monotonic() + max(0.0, wait_idle_sec)
-    last_gpu: Optional[dict] = None
-    while True:
-        gpus = {g["bdf"]: g for g in query_nvidia_smi()}
-        if bdf not in gpus:
-            raise RuntimeError(f"{bdf}: GPU not found in nvidia-smi")
-        g = gpus[bdf]
-        last_gpu = g
-        # Always allow emergency restore to stock 65 even under load if caller explicitly passes force_live
-        if allow_busy or (g["mem_used_mib"] <= 64 and g["util_gpu_pct"] <= 5):
-            return g
-        if time.monotonic() >= deadline:
-            break
-        time.sleep(0.35)
-    assert last_gpu is not None
-    raise RuntimeError(
-        f"{bdf}: GPU not idle (util={last_gpu['util_gpu_pct']}%, mem={last_gpu['mem_used_mib']} MiB) "
-        f"— refusing live HBM2 switch to NDIV {target_ndiv}"
-    )
 
 
 def parse_hbm_conf(conf_path: Path) -> Dict[str, int]:
