@@ -1,0 +1,28 @@
+# Local proprietary firmware dumps & private host survey artifacts (NEVER commit to public repo!)
+backups/
+tools/
+SURVEY_REPORT.md
+*.bin
+*.rom
+*.nvrom
+
+# Python / build / test artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Local reports / scratch
+*.log
+report*.json
+report*.md
+.DS_Store
+Thumbs.db

@@ -1,0 +1,99 @@
+# volta-doctor
+
+**Comprehensive hardware diagnostics, Zero-SBE HBM2 silicon-yield cliff prober, zero-flash unlock suite, and real-time thermal/ECC guard for NVIDIA Tesla V100 (GV100).**
+
+- **Zero external Python dependencies** — pure Python stdlib (`>=3.9`) + `ctypes` (`libcuda.so.1`) with inline SM 7.0 PTX kernels (no `nvcc`, PyTorch, or CuPy needed).
+- **Zero SPI flash writes** — every unlock is volatile and reversible; a reboot cleanly returns the GPU to its untouched factory EEPROM.
+- **Zero proprietary firmware blobs** — native Soft-vBIOS reads each GPU's own BAR0 PROM (`0x300000`) read-only, preserves 100% of per-card InfoROM/ECC/retired-page tables, and validates every byte before patching.
+
+---
+
+## Feature Overview
+
+### 1. 10-Point Hardware & Unlock-Readiness Diagnostics (`check` / `status`)
+- **GPU & BAR0 Identity:** `PMC_BOOT_0 == 0x140000A1` canary, VID PWM live rail voltage, NAFLL `M`-dividers, 16-FBPA HBM2 PLL `NDIV`, and 8-PLL 36-bit hardware-metered DRAM frequency.
+- **VBIOS & Driver WAR Detection:** Reads native BIT `'i'` build changelist & board SKU directly from BAR0 PROM; automatically detects NVIDIA RM's hardcoded 300 W power-policy WAR (`_nv051723rm`, `G5030201 CL < 22,687,965` on `88.00.13.00.02`).
+- **ECC & Silicon Health Grading (`A / B / C / D`):** Tracks volatile/aggregate SBE & DBE, retired SBE/DBE/pending pages, and recommends safe starting NDIV rungs.
+- **Fleet Cooling Skew Detection:** Flags outlier GPUs running `>= +10°C` hotter than same-SKU peers (catching dried TIM or poor waterblock contact before tuning).
+- **Interconnect & Error Audit:** PCIe link Gen/Width, `MaxPayload`, `MaxReadReq`, `ExtTag`, `Relaxed Ordering`, BAR1 aperture, NVLink 2.0 link speeds, `dmesg` PCIe AER Correctable/Uncorrectable counts per BDF, and NVRM `Xid` counts.
+- **Silicon Binning Inspector:** Read-only fuse audit showing active SMs (e.g., `80/84`), purely software-binned vs physically defective TPCs, FP64 speed fuse, and hardware security fuse state.
+- **Shareable Output:** Terminal table, `--json`, `--markdown`, and `--redact` (scrubs serials, UUIDs, fingerprints, and hostname).
+
+### 2. Zero-SBE HBM2 Silicon-Yield Cliff Prober (`probe`)
+Short sequential copy benchmarks often miss marginal HBM2 clocks that fail hours later under real LLM inference. `volta-doctor probe` attacks HBM2 silicon timing margins directly using pure inline SM 7.0 PTX:
+- **Multi-Pattern Full-VRAM Sweep (~80% VRAM):** SSO worst-case `0xAAAAAAAA/0x55555555`, byte-lane crosstalk `0x00FF00FF/0xFF00FF00`, and address-hashed PRNG / inverted PRNG.
+- **Random Bank-Conflict & Row-Miss Hammer (`mem_bank_hammer`):** Bijective 1.3 MiB coprime lane strides using cache-bypassing `ld.global.cv` + write-through `st.global.wt` to thrash `tRC`/`tFAW` across all 32 FBPA subpartitions.
+- **Pulsed `di/dt` Voltage-Droop Stress:** Rapid `0% <-> 100%` Tensor Core HMMA bursts interleaved with HBM2 readback to provoke substrate/interposer voltage droop.
+- **Zero-SBE Automated Cliff Finder (`probe cliff`):** Steps `NDIV` upward on an idle GPU while polling volatile DRAM SBE/DBE at 1 Hz; **aborts immediately on the first `SBE >= 1`**, restores safe clocks, and computes a **24/7 guard-band target (`cliff - 3` NDIV, or `cliff - 4` if retired pages exist)** — optionally writing `/etc/volta-doctor/hbm.conf`.
+- **4-Kernel Bit-Exact Compute Gate (`probe gate`):** Deterministic FP32 reflection chain, Tensor Core HMMA, L2/XBAR 2 MiB bandwidth, and ECC/Xid check.
+
+### 3. Complete V100 Unlock Suite (Safety-Tiered, Zero-Flash)
+
+| Tier | Feature | Command | Risk & Requirements |
+|---|---|---|---|
+| **Tier 1 (Safe 24/7)** | Native Per-GPU Soft-vBIOS (`1912 MHz` SM ceiling, stock VFE voltage, stock PL or `350 W` on `4F` SXM2) | `volta-doctor apply vbios --save-cache` | Zero-flash, zero-`rmmod`, 100% ECC/InfoROM preserved (`88.00.4F.00.09`, `88.00.13.00.02`, `88.00.7E.00.03`) |
+| **Tier 1 (Safe 24/7)** | Per-Card HBM2 PLL `NDIV` Unlock (`65..82`, `877.5..1107.0 MHz`, hardware-metered) | `volta-doctor apply hbm` | Must be paired with `probe cliff` guard-band & `guard` daemon |
+| **Tier 1 (Safe 24/7)** | Max Application Clock Lock & Persistence Mode | `volta-doctor apply app-clock` | Safe |
+| **Tier 2 (Opt-In Extreme)** | High-Power SXM2 Unlock (up to `450 W` on `4F`) / PCIe (up to `300 W` on `7E`) | `volta-doctor apply vbios --pl 450 --allow-high-power --i-understand-risk` | Dedicated liquid cooling & VRM airflow required |
+| **Tier 2 (Opt-In Extreme)** | Extended Boost Ceiling (`1912 -> 2500 MHz`, TLVs + `slot14`) & VFE Voltage Curve Unlock (`mild` / `high` / `ladp20` on `4F`) | `volta-doctor apply vbios --clock 2500 --vfe ladp20 --i-understand-risk` | Raises NVVDD rail ceiling & reduces thermal derating; liquid cooling required |
+| **Tier 3 (Experimental)** | AVFS NAFLL Post-Divider `M` Tuning (`sm`, `xbar0`, `xbarE`, `video`: `M = 22..27`) | `volta-doctor apply nafll --card <BDF> --domain xbar0=24 --i-understand-risk` | Lowering `sm` M `< 27` can hang on `P0 -> P8` idle transitions; Soft-vBIOS is strongly preferred for 24/7 |
+
+### 4. Real-Time Thermal & Zero-SBE ECC Watchdog (`guard` / `install`)
+- Protects unlocked cards (`> 900 MHz` metered HBM2) without ever throttling stock `877.5 MHz` cards.
+- **Zero-SBE default (`--sbe-trip 1`):** Catches HBM2 silicon-yield margin breaches before uncorrectable DBE (`Xid 48`) kills workloads.
+- **Selectable ECC reaction (`--sbe-action`):**
+  - `restore` (default): immediately restores `877.5 MHz` + lowers power limit and latches `TRIPPED_ECC`.
+  - `stepdown`: drops HBM2 by `-2 NDIV` (`-27 MHz`) on first SBE and hard-restores `877.5 MHz` on any second SBE or DBE.
+- **Two-Stage Thermal Guard:** `>= 67°C` soft throttle (`180 W`, auto-clears `<= 58°C`), `>= 70°C × 3` or `>= 75°C` hard restore to `877.5 MHz`.
+- **One-Command `systemd` Persistence (`install` / `uninstall`):** Installs `volta-doctor-vbios.service` (`Before=nvidia-persistenced.service`), `volta-doctor-hbm.service`, and `volta-doctor-guard.service`.
+
+---
+
+## Installation
+
+```bash
+git clone https://github.com/wjsghk7664/volta-doctor.git
+cd volta-doctor
+sudo pip3 install --no-build-isolation .
+# Or run directly without installing:
+PYTHONPATH=src sudo -E python3 -m volta_doctor.cli --help
+```
+
+---
+
+## Quickstart Workflow
+
+```bash
+# 1. Run read-only comprehensive diagnostics (safe to run under live workloads)
+sudo volta-doctor check
+sudo volta-doctor check --markdown --redact --out report.md
+
+# 2. Find each card's Zero-SBE HBM2 silicon-yield cliff & save guard-banded config
+#    (Run while target GPU is idle!)
+sudo volta-doctor probe cliff --card 0000:c6:00.0 --duration 90 --guard-band 3 --write-conf
+
+# 3. Dry-run & apply Tier 1 conservative Soft-vBIOS (1912 MHz / stock VFE)
+#    Stage while GPUs have 0 clients (or via systemd Before=nvidia-persistenced.service on boot)
+sudo volta-doctor apply vbios --dry-run
+sudo volta-doctor apply vbios --save-cache
+
+# 4. Verify 4-kernel compute & HBM2 integrity gate
+sudo volta-doctor probe gate
+
+# 5. Install systemd persistence + Zero-SBE guard daemon
+sudo volta-doctor install --sbe-trip 1 --sbe-action restore
+
+# 6. Instant volatile rollback at any time
+sudo volta-doctor restore all
+```
+
+---
+
+## Documentation
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Hardware mechanics: GV100 BAR0 HBM2 PLL, per-GPU procfs Soft-vBIOS, NVIDIA RM `88.00.13.00.02` 300 W WAR, VFE presets, NAFLL domains, and HBM2 yield physics.
+- [docs/SAFETY.md](docs/SAFETY.md) — Safety tiers, forbidden BAR0 windows, GPU-swap cache protection, and recovery procedures.
+
+## License
+
+MIT License — see [LICENSE](LICENSE). Hardware modifications and overclocking are performed strictly at your own risk; see [docs/SAFETY.md](docs/SAFETY.md).
