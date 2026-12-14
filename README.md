@@ -6,6 +6,14 @@
 - **Zero SPI flash writes** — every unlock is volatile and reversible; a reboot cleanly returns the GPU to its untouched factory EEPROM.
 - **Zero proprietary firmware blobs** — native Soft-vBIOS reads each GPU's own BAR0 PROM (`0x300000`) read-only, preserves 100% of per-card InfoROM/ECC/retired-page tables, and validates every byte before patching.
 
+> [!WARNING]
+> **Hardware & Overclocking Safety Disclaimer (Use at Your Own Risk)**: Modifying GPU power limits, voltage/frequency curves, or HBM2 memory clocks operates outside NVIDIA factory specifications and is performed **strictly at your own risk** (no warranty). Always:
+> 1. Probe each individual GPU's silicon limit on an idle card (`volta-doctor probe cliff --guard-band 3`) and **keep `volta-doctor guard --sbe-trip 1` active** whenever running above stock `877.5 MHz` HBM2 or stock power caps.
+> 2. Respect **Full-VRAM (`12+ GB`) vs Half-VRAM (`~6 GB`) HBM2 ceilings**: full-framebuffer 24/7 LLM serving activates all upper HBM2 FBPA banks at higher sustained junction temperatures (`65–71°C`) and requires a conservative Full-VRAM guard-band (`>= 2–3` NDIV steps below cliff), whereas PCIe V100 cards remain permanently hard-locked at `<= 250 W` to protect single 8-pin power connectors.
+> 3. Restore stock baseline clocks and idle power caps (`volta-doctor restore all` / `nvidia-smi -pl 200`) after benchmarking. Read **[docs/SAFETY.md](docs/SAFETY.md)** in full before applying any unlock.
+
+> **Real-World Volta `sm_70` LLM Ecosystem (`1,002.26 tok/s` Single-Stream on V100)**: `volta-doctor`'s per-card Zero-SBE HBM2 cliff prober and `300 W` zero-flash Soft-vBIOS power unlock power the **[VoltaXceed](https://github.com/wjsghk7664/VoltaXceed)** + **[VTQ 1.0](https://github.com/wjsghk7664/VTQ)** showcase on `6× Tesla V100-SXM2-16GB`, achieving **`1,002.26 tok/s` single-stream (`886.28 tok/s` 100% strict lossless `--no-relax`)** and **`2,356.96 tok/s` `C=16` steady** on [`Qwen4-35B-A3B-KO VTQ-5.1bpw`](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw) with **`ECC DBE = 0, SBE = 0`** across every run.
+
 ---
 
 ## Feature Overview
