@@ -65,7 +65,8 @@ sudo volta-doctor restore all
 ### 1. 10종 하드웨어 및 언락 준비 진단 (`check` / `status`)
 
 - **GPU · BAR0 식별**: `PMC_BOOT_0 == 0x140000A1` 확인, 실시간 VID PWM 전압, NAFLL `M`-분주비, 16-FBPA HBM2 PLL `NDIV`, 8-PLL 36비트 하드웨어 계측 DRAM 주파수.
-- **VBIOS · 드라이버 WAR 감지**: BAR0 PROM에서 BIT `'i'` 빌드 번호 및 보드 SKU를 직접 읽어 NVIDIA RM의 300 W 하드코딩 WAR(`_nv051723rm`, `88.00.13.00.02`의 `G5030201 CL < 22,687,965`)을 자동 감지.
+- **VBIOS · 드라이버 WAR 감지**: BAR0 PROM에서 BIT `'i'` 빌드 번호 및 보드 SKU를 직접 조회합니다.
+  - NVIDIA RM의 300 W 하드코딩 WAR(`_nv051723rm`, `88.00.13.00.02`의 `G5030201 CL < 22,687,965`)을 자동 감지합니다.
 - **ECC · 실리콘 건강 등급 (`A / B / C / D`)**: 휘발성/누적 SBE·DBE, 퇴역/보류 페이지를 추적하고 안전한 시작 NDIV 단계를 권장.
 - **플릿 쿨링 편차 감지**: 동일 SKU 동료 GPU보다 `>= +10°C` 높은 카드를 경고(써멀 경화·워터블록 밀착 불량 조기 발견).
 - **인터커넥트 · 에러 감사**: PCIe Gen/Width, `MaxPayload`, `MaxReadReq`, `ExtTag`, `Relaxed Ordering`, BAR1, NVLink 2.0 속도, BDF별 `dmesg` PCIe AER 및 NVRM `Xid` 집계.
@@ -79,7 +80,9 @@ sudo volta-doctor restore all
 - **다중 패턴 전체 VRAM 스윕 (~80% VRAM)**: SSO 최악 패턴(`0xAAAAAAAA/0x55555555`), 바이트-레인 크로스토크(`0x00FF00FF/0xFF00FF00`), 주소 해시 PRNG / 반전 PRNG.
 - **랜덤 뱅크 충돌 해머 (`mem_bank_hammer`)**: 1.3 MiB 서로소 스트라이드와 `ld.global.cv` + `st.global.wt`로 32개 FBPA 서브파티션 전체의 `tRC`/`tFAW`를 집중 타격.
 - **펄스 `di/dt` 전압 강하 스트레스**: `0% <-> 100%` 텐서 코어 HMMA 버스트와 HBM2 리드백을 교차 실행해 기판/인터포저 전압 강하를 유도.
-- **Zero-SBE 자동 한계 탐색 (`probe cliff`)**: 유휴 GPU에서 1 Hz로 DRAM SBE/DBE를 감시하며 `NDIV`를 상승, **첫 `SBE >= 1` 즉시 중단** 후 안전 클럭 복구 및 **24/7 가드밴드(`cliff - 3`, 퇴역 페이지 존재 시 `cliff - 4`)**를 `/etc/volta-doctor/hbm.conf`에 저장.
+- **Zero-SBE 자동 한계 탐색 (`probe cliff`)**:
+  - 유휴 GPU에서 1 Hz로 DRAM SBE/DBE를 감시하며 `NDIV`를 상승, **첫 `SBE >= 1` 즉시 중단** 후 안전 클럭을 복구합니다.
+  - **24/7 가드밴드(`cliff - 3`, 퇴역 페이지 존재 시 `cliff - 4`)**를 `/etc/volta-doctor/hbm.conf`에 저장합니다.
 - **4-커널 비트 일치 연산 게이트 (`probe gate`)**: 결정적 FP32 반사 체인, HMMA, L2/XBAR 2 MiB 대역폭, ECC/Xid 점검.
 
 ### 3. 안전 등급별 V100 무플래싱 언락 스위트
@@ -90,8 +93,10 @@ sudo volta-doctor restore all
 | **Tier 1 (24/7 안전)** | 카드별 HBM2 PLL `NDIV` 언락 (`65..82`, `877.5..1107.0 MHz`, 유휴 시만 상향) | `volta-doctor apply hbm` | `probe cliff` 가드밴드 및 `guard` 데몬 병행 필수 |
 | **Tier 1 (24/7 안전)** | 최대 애플리케이션 클럭 고정 & Persistence 모드 | `volta-doctor apply app-clock` | 안전 |
 | **Tier 2 (고전력)** | SXM2 고전력 언락 (`4F` 최대 `351..380 W`; **PCIe 영구 `250 W` 상한**) | `volta-doctor apply vbios --pl 380 --allow-high-power --i-understand-risk` | 전용 수랭, 서버급 VRM/캐리어 냉각 및 `guard` 데몬 필수 |
-| **Tier 2 (VFE/클럭)** | 부스트 상한 확장 (`1912..2500 MHz`) & 보수적 VFE 상향 (`mild 1.100 V` / `high 1.125 V`, `1.125 V`·`-1,093.75 uV/°C` 불변) | `volta-doctor apply vbios --clock 2100 --vfe mild --i-understand-risk` | 수랭 필수; 순정 전압 상한 및 열 디레이팅 불변식 유지 |
+| **Tier 2 (VFE/클럭)** | 부스트 상한 확장 (`1912..2500 MHz`) & 보수적 VFE 상향 (`mild 1.100 V` / `high 1.125 V`) | `volta-doctor apply vbios --clock 2100 --vfe mild --i-understand-risk` | 수랭 필수; 순정 전압 상한 및 열 디레이팅 불변식 유지 |
 | **Tier 3 (실험적)** | AVFS NAFLL `M` 튜닝 (`sm 25..27`, `xbar0`/`xbarE`/`video 23..27`) 및 HBM2 `NDIV 83..84` (최대 `1134 MHz`) | `volta-doctor apply nafll --card <BDF> --domain xbar0=24 --i-understand-risk` | 유휴 전용; `sm M < 27`은 `P0 -> P8` 전환 시 행 위험; 24/7은 Soft-vBIOS 권장 |
+
+- **고정 안전 불변식**: PCIe 카드는 **250 W** 상한이 영구 고정되며, VFE 상향 시에도 **`1.125 V`** 및 순정 **`-1,093.75 uV/°C`** 열 디레이팅을 절대 초과하지 않습니다.
 
 ### 4. 실시간 온도 · Zero-SBE ECC 워치독 (`guard` / `install`)
 
@@ -102,7 +107,8 @@ sudo volta-doctor restore all
 - **Zero-SBE 기본 정책 (`--sbe-trip 1`)**: 복구 불가 DBE(`Xid 48`)로 작업이 죽기 전에 HBM2 마진 이탈을 선제 차단.
   - `--sbe-action restore` *(기본)*: 즉시 `877.5 MHz` 복구 + 전력 제한 하향 및 `TRIPPED_ECC` 래치.
   - `--sbe-action stepdown`: 첫 SBE 시 HBM2를 `-2 NDIV` (`-27 MHz`) 강등, 두 번째 SBE 또는 DBE 시 `877.5 MHz` 강제 복구.
-- **원커맨드 `systemd` 영속화 (`install` / `uninstall`)**: `volta-doctor-vbios.service`(`Before=nvidia-persistenced.service`), `volta-doctor-hbm.service`, `volta-doctor-guard.service` 자동 설치.
+- **원커맨드 `systemd` 영속화 (`install` / `uninstall`)**:
+  - `volta-doctor-vbios.service`(`Before=nvidia-persistenced.service`), `volta-doctor-hbm.service`, `volta-doctor-guard.service` 자동 설치.
 
 ---
 
